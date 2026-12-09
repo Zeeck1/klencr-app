@@ -1,0 +1,730 @@
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Pressable, useWindowDimensions } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import Svg, { Defs, Line, LinearGradient, Stop } from 'react-native-svg';
+import { Ionicons } from '@expo/vector-icons';
+import { useTheme } from '../contexts/ThemeContext';
+import { AiResponseCopyWrap } from './AiResponseCopyWrap';
+import { AiResponseContent } from './AiResponseContent';
+import type { AiAnswer } from '../types/database';
+import {
+  AI_MODEL_ORDER,
+  MODEL_BRAND,
+  getAnswerModelLabel,
+  getModelAccent,
+  type AiModelName,
+} from '../types/models';
+import { Spacing, FontSize, BorderRadius } from '../constants/theme';
+import { prepareAiResponseText, resolveAiAnswerDisplay } from '../lib/decodeHtmlEntities';
+import { setSmartFeedPagerLocked } from '../lib/smartFeedPagerLock';
+
+type SmartFeedAiResponsesProps = {
+  postId: string;
+  answers: AiAnswer[];
+  blockSiblingPressRef?: React.MutableRefObject<boolean>;
+  onAnswerToggle?: (expanded: boolean) => void;
+  /** Scroll anchor for the expanded AI response panel. */
+  panelAnchorRef?: React.RefObject<View | null>;
+  /** Fired when a model tab is selected and the response panel opens. */
+  onModelSelected?: () => void;
+  /** Gradient breakline before the user info block (Smart Feed media posts). */
+  showBottomDivider?: boolean;
+  /** Embedded inside advice sheet/panel — no outer press capture. */
+  embedded?: boolean;
+};
+
+export function SmartFeedSectionDivider({ dividerId }: { dividerId: string }) {
+  const { colors, isDark } = useTheme();
+  const gradientId = `smart-feed-section-divider-${dividerId}`;
+
+  return (
+    <View
+      style={styles.sectionDivider}
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      <Svg width="100%" height={3} viewBox="0 0 100 3" preserveAspectRatio="none">
+        <Defs>
+          <LinearGradient id={gradientId} x1="0" y1="0" x2="100" y2="0" gradientUnits="userSpaceOnUse">
+            <Stop offset="0" stopColor={colors.primary} stopOpacity="0" />
+            <Stop offset="0.18" stopColor={colors.primary} stopOpacity={isDark ? 0.14 : 0.1} />
+            <Stop offset="0.5" stopColor={colors.primaryLight} stopOpacity={isDark ? 0.5 : 0.42} />
+            <Stop offset="0.82" stopColor={colors.primary} stopOpacity={isDark ? 0.14 : 0.1} />
+            <Stop offset="1" stopColor={colors.primary} stopOpacity="0" />
+          </LinearGradient>
+        </Defs>
+        <Line
+          x1="0"
+          y1="1.5"
+          x2="100"
+          y2="1.5"
+          stroke={`url(#${gradientId})`}
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </Svg>
+    </View>
+  );
+}
+
+function SmartFeedAiResponsesComponent({
+  postId,
+  answers,
+  blockSiblingPressRef,
+  onAnswerToggle,
+  panelAnchorRef,
+  onModelSelected,
+  showBottomDivider = false,
+  embedded = false,
+}: SmartFeedAiResponsesProps) {
+  const { colors, isDark } = useTheme();
+  const { width: windowWidth } = useWindowDimensions();
+  const isCompactPhone = windowWidth < 375;
+  const [selectedModel, setSelectedModel] = useState<AiModelName | null>(null);
+
+  const sortedAnswers = useMemo(
+    () =>
+      AI_MODEL_ORDER.map((model) => answers.find((answer) => answer.model_name === model)).filter(
+        Boolean,
+      ) as AiAnswer[],
+    [answers],
+  );
+
+  const selectedIndex = useMemo(
+    () =>
+      selectedModel == null
+        ? -1
+        : sortedAnswers.findIndex((answer) => answer.model_name === selectedModel),
+    [selectedModel, sortedAnswers],
+  );
+
+  const swipeTranslateX = useSharedValue(0);
+  const swipeOpacity = useSharedValue(1);
+  const canSwipePrevSV = useSharedValue(false);
+  const canSwipeNextSV = useSharedValue(false);
+  const pagerLockedRef = useRef(false);
+
+  useEffect(() => {
+    canSwipePrevSV.value = selectedIndex > 0;
+    canSwipeNextSV.value = selectedIndex >= 0 && selectedIndex < sortedAnswers.length - 1;
+  }, [selectedIndex, sortedAnswers.length, canSwipePrevSV, canSwipeNextSV]);
+
+  const lockOuterPager = useCallback(() => {
+    if (embedded || pagerLockedRef.current) return;
+    pagerLockedRef.current = true;
+    setSmartFeedPagerLocked(true);
+  }, [embedded]);
+
+  const unlockOuterPager = useCallback(() => {
+    if (!pagerLockedRef.current) return;
+    pagerLockedRef.current = false;
+    setSmartFeedPagerLocked(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pagerLockedRef.current) {
+        pagerLockedRef.current = false;
+        setSmartFeedPagerLocked(false);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (embedded) return;
+    setSelectedModel(null);
+    swipeTranslateX.value = 0;
+    swipeOpacity.value = 1;
+    onAnswerToggle?.(false);
+    // Only reset when the post changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [postId]);
+
+  useEffect(() => {
+    if (!embedded) return;
+    if (sortedAnswers.length === 0) {
+      setSelectedModel(null);
+      onAnswerToggle?.(false);
+      return;
+    }
+    setSelectedModel((prev) => {
+      if (prev && sortedAnswers.some((answer) => answer.model_name === prev)) return prev;
+      return sortedAnswers[0]?.model_name ?? null;
+    });
+    onAnswerToggle?.(true);
+  }, [embedded, sortedAnswers, onAnswerToggle]);
+
+  useEffect(() => {
+    if (selectedModel == null) return;
+    onModelSelected?.();
+  }, [selectedModel, onModelSelected]);
+
+  const selectedAnswer = useMemo(
+    () => sortedAnswers.find((answer) => answer.model_name === selectedModel) ?? null,
+    [selectedModel, sortedAnswers],
+  );
+
+  const selectedDisplay = useMemo(
+    () => resolveAiAnswerDisplay(selectedAnswer?.answer_text ?? ''),
+    [selectedAnswer?.answer_text],
+  );
+
+  const selectedBody = useMemo(() => {
+    if (!selectedAnswer) return '';
+    if (selectedDisplay.isServiceError) return selectedDisplay.serviceErrorMessage;
+    return prepareAiResponseText(selectedAnswer.answer_text);
+  }, [selectedAnswer, selectedDisplay]);
+
+  const closePanel = useCallback(() => {
+    setSelectedModel(null);
+    onAnswerToggle?.(false);
+  }, [onAnswerToggle]);
+
+  const onNavPress = useCallback(
+    (model: AiModelName) => {
+      swipeTranslateX.value = 0;
+      swipeOpacity.value = 1;
+      if (embedded) {
+        setSelectedModel(model);
+        onAnswerToggle?.(true);
+        return;
+      }
+      setSelectedModel((prev) => {
+        const next = prev === model ? null : model;
+        onAnswerToggle?.(next != null);
+        return next;
+      });
+    },
+    [embedded, onAnswerToggle, swipeOpacity, swipeTranslateX],
+  );
+
+  const stepModelByDelta = useCallback(
+    (delta: 1 | -1) => {
+      if (sortedAnswers.length < 2) return;
+      setSelectedModel((prev) => {
+        if (!prev) return prev;
+        const currentIdx = sortedAnswers.findIndex((answer) => answer.model_name === prev);
+        if (currentIdx < 0) return prev;
+        const nextIdx = currentIdx + delta;
+        if (nextIdx < 0 || nextIdx >= sortedAnswers.length) return prev;
+        onAnswerToggle?.(true);
+        return sortedAnswers[nextIdx].model_name;
+      });
+    },
+    [onAnswerToggle, sortedAnswers],
+  );
+
+  const panelSwipeGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(sortedAnswers.length > 1)
+        .activeOffsetX([-10, 10])
+        .failOffsetY([-14, 14])
+        .onTouchesDown(() => {
+          runOnJS(lockOuterPager)();
+        })
+        .onUpdate((e) => {
+          const goingNext = e.translationX < 0;
+          const allowed = goingNext ? canSwipeNextSV.value : canSwipePrevSV.value;
+          const dx = allowed ? e.translationX : e.translationX * 0.2;
+          swipeTranslateX.value = dx;
+          swipeOpacity.value = allowed
+            ? Math.max(0.65, 1 - Math.abs(dx) / 360)
+            : 1;
+        })
+        .onEnd((e) => {
+          const goingNext = e.translationX < 0;
+          const allowed = goingNext ? canSwipeNextSV.value : canSwipePrevSV.value;
+          const triggered =
+            allowed &&
+            (Math.abs(e.translationX) > 40 ||
+              (Math.abs(e.translationX) > 16 && Math.abs(e.velocityX) > 360));
+
+          if (triggered) {
+            const delta: 1 | -1 = goingNext ? 1 : -1;
+            const exitX = goingNext ? -46 : 46;
+            const enterX = goingNext ? 34 : -34;
+            swipeTranslateX.value = withTiming(exitX, { duration: 95 }, (finished) => {
+              if (!finished) return;
+              runOnJS(stepModelByDelta)(delta);
+              swipeTranslateX.value = enterX;
+              swipeOpacity.value = 0.72;
+              swipeTranslateX.value = withSpring(0, { damping: 24, stiffness: 320 });
+              swipeOpacity.value = withTiming(1, { duration: 150 });
+            });
+            swipeOpacity.value = withTiming(0.55, { duration: 95 });
+          } else {
+            swipeTranslateX.value = withSpring(0, { damping: 24, stiffness: 320 });
+            swipeOpacity.value = withTiming(1, { duration: 120 });
+          }
+        })
+        .onTouchesUp(() => {
+          runOnJS(unlockOuterPager)();
+        })
+        .onTouchesCancelled(() => {
+          runOnJS(unlockOuterPager)();
+        })
+        .onFinalize(() => {
+          runOnJS(unlockOuterPager)();
+        }),
+    [
+      canSwipeNextSV,
+      canSwipePrevSV,
+      lockOuterPager,
+      sortedAnswers.length,
+      stepModelByDelta,
+      swipeOpacity,
+      swipeTranslateX,
+      unlockOuterPager,
+    ],
+  );
+
+  const panelAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: swipeTranslateX.value }],
+    opacity: swipeOpacity.value,
+  }));
+
+  const onPanelPressIn = useCallback(() => {
+    if (blockSiblingPressRef) blockSiblingPressRef.current = true;
+  }, [blockSiblingPressRef]);
+
+  const onPanelPressOut = useCallback(() => {
+    setTimeout(() => {
+      if (blockSiblingPressRef) blockSiblingPressRef.current = false;
+    }, 120);
+  }, [blockSiblingPressRef]);
+
+  const panelBackground = isDark ? 'rgba(255,255,255,0.045)' : '#F8F9FC';
+  const idleChipBackground = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.045)';
+
+  const renderAnswerPanel = useCallback(
+    (answer: AiAnswer, options?: { first?: boolean; pressable?: boolean; withTopGap?: boolean }) => {
+      const display = resolveAiAnswerDisplay(answer.answer_text ?? '');
+      if (!display.content && !display.isServiceError) return null;
+
+      const body = display.isServiceError
+        ? display.serviceErrorMessage
+        : prepareAiResponseText(answer.answer_text);
+      const isServiceError = display.isServiceError;
+
+      const accent = getModelAccent(answer.model_name, colors);
+      const panelStyle = [
+        styles.panel,
+        options?.withTopGap ? styles.panelWithTopGap : null,
+        {
+          backgroundColor: panelBackground,
+          borderColor: accent + (isDark ? '30' : '22'),
+        },
+        panelAnimatedStyle,
+      ];
+
+      const headerRow = (
+        <View
+          style={[
+            styles.panelHeader,
+            { borderBottomColor: accent + (isDark ? '20' : '16') },
+          ]}
+        >
+          <View style={styles.panelHeaderLeft}>
+            <View style={[styles.panelDotHalo, { backgroundColor: accent + (isDark ? '28' : '1A') }]}>
+              <View style={[styles.panelDotCore, { backgroundColor: accent }]} />
+            </View>
+            <Text style={[styles.panelModelName, { color: colors.text }]} numberOfLines={1}>
+              {getAnswerModelLabel(answer.model_name)}
+            </Text>
+          </View>
+          {options?.pressable ? (
+            <Ionicons name="chevron-up" size={16} color={colors.textTertiary} />
+          ) : null}
+        </View>
+      );
+
+      const responsiveBodyStyle = isCompactPhone
+        ? [styles.panelBody, styles.panelBodyCompact]
+        : [styles.panelBody];
+      const contentBlock = isServiceError ? (
+        <Text style={[...responsiveBodyStyle, { color: colors.error }]}>{body}</Text>
+      ) : (
+        <AiResponseCopyWrap plainText={body}>
+          <AiResponseContent
+            text={body}
+            textStyle={[...responsiveBodyStyle, { color: colors.text }]}
+          />
+        </AiResponseCopyWrap>
+      );
+
+      const responsiveBodyWrapStyle = isCompactPhone
+        ? [styles.panelBodyWrap, styles.panelBodyWrapCompact]
+        : styles.panelBodyWrap;
+      const cardNode = !options?.pressable ? (
+        <Animated.View style={panelStyle}>
+          {headerRow}
+          <View style={responsiveBodyWrapStyle}>{contentBlock}</View>
+        </Animated.View>
+      ) : (
+        <Animated.View style={panelStyle}>
+          <Pressable
+            onPress={closePanel}
+            onPressIn={onPanelPressIn}
+            onPressOut={onPanelPressOut}
+            accessibilityRole="button"
+            accessibilityLabel="Close AI response"
+            style={({ pressed }) => [pressed ? styles.panelInnerPressed : null]}
+          >
+            {headerRow}
+            <View style={responsiveBodyWrapStyle}>{contentBlock}</View>
+          </Pressable>
+        </Animated.View>
+      );
+
+      return (
+        <View
+          key={answer.id}
+          ref={options?.first ? panelAnchorRef : undefined}
+          collapsable={false}
+        >
+          <GestureDetector gesture={panelSwipeGesture}>{cardNode}</GestureDetector>
+        </View>
+      );
+    },
+    [
+      closePanel,
+      colors,
+      isCompactPhone,
+      isDark,
+      onPanelPressIn,
+      onPanelPressOut,
+      panelAnchorRef,
+      panelAnimatedStyle,
+      panelBackground,
+      panelSwipeGesture,
+    ],
+  );
+
+  if (sortedAnswers.length === 0) return null;
+
+  const modelNavBar = embedded ? (
+    <View style={[styles.navOuterEmbedded, { borderBottomColor: colors.borderLight }]}>
+      <View style={styles.navTrackEmbedded}>
+        {sortedAnswers.map((answer) => {
+          const active = selectedModel === answer.model_name;
+          const accent = getModelAccent(answer.model_name, colors);
+
+          return (
+            <TouchableOpacity
+              key={answer.id}
+              onPress={() => onNavPress(answer.model_name)}
+              activeOpacity={0.78}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response`}
+              style={styles.navItemEmbedded}
+            >
+              <View style={styles.navItemContent}>
+                <View
+                  style={[
+                    styles.navDot,
+                    { backgroundColor: accent, opacity: active ? 1 : 0.45 },
+                    active ? styles.navDotActive : null,
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.navLabel,
+                    { color: active ? accent : colors.textSecondary, opacity: active ? 1 : 0.72 },
+                    active && styles.navLabelActive,
+                  ]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.72}
+                >
+                  {MODEL_BRAND[answer.model_name]}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.navIndicatorEmbedded,
+                  { backgroundColor: active ? accent : 'transparent' },
+                ]}
+              />
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    </View>
+  ) : (
+    <View style={styles.pillRow}>
+      {sortedAnswers.map((answer) => {
+        const active = selectedModel === answer.model_name;
+        const accent = getModelAccent(answer.model_name, colors);
+
+        return (
+          <TouchableOpacity
+            key={answer.id}
+            onPress={() => onNavPress(answer.model_name)}
+            activeOpacity={0.8}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response`}
+            style={[
+              styles.pillChip,
+              {
+                backgroundColor: active
+                  ? accent + (isDark ? '26' : '16')
+                  : idleChipBackground,
+                borderColor: active ? accent + (isDark ? '58' : '44') : 'transparent',
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.pillDot,
+                {
+                  backgroundColor: accent,
+                  opacity: active ? 1 : 0.7,
+                },
+                active ? styles.pillDotActive : null,
+              ]}
+            />
+            <Text
+              style={[
+                styles.pillLabel,
+                {
+                  color: active ? (isDark ? colors.white : accent) : colors.textSecondary,
+                },
+                active && styles.pillLabelActive,
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.72}
+            >
+              {MODEL_BRAND[answer.model_name]}
+            </Text>
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+
+  const body = (
+    <>
+      {modelNavBar}
+
+      {selectedAnswer && selectedBody ? (
+        embedded ? (
+          renderAnswerPanel(selectedAnswer, { first: true, withTopGap: true })
+        ) : (
+          renderAnswerPanel(selectedAnswer, { pressable: true, first: true, withTopGap: true })
+        )
+      ) : null}
+
+      {showBottomDivider && !embedded ? (
+        <SmartFeedSectionDivider dividerId={`${postId}-user`} />
+      ) : null}
+    </>
+  );
+
+  if (embedded) {
+    return <View style={[styles.wrap, styles.wrapEmbedded]}>{body}</View>;
+  }
+
+  return (
+    <Pressable
+      style={[styles.wrap, showBottomDivider ? styles.wrapWithDivider : null]}
+      collapsable={false}
+      android_ripple={null}
+      onPressIn={() => {
+        if (blockSiblingPressRef) blockSiblingPressRef.current = true;
+      }}
+      onPressOut={() => {
+        setTimeout(() => {
+          if (blockSiblingPressRef) blockSiblingPressRef.current = false;
+        }, 120);
+      }}
+      onPress={() => {
+        /* absorb taps so the card does not open post detail */
+      }}
+    >
+      {body}
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    marginBottom: Spacing.lg,
+  },
+  wrapWithDivider: {
+    marginBottom: 0,
+  },
+  wrapEmbedded: {
+    marginBottom: 0,
+  },
+  sectionDivider: {
+    marginTop: Spacing.md,
+    marginBottom: Spacing.md,
+  },
+  pillRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  pillChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    minWidth: 0,
+  },
+  pillDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  pillDotActive: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  pillLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: -0.1,
+    textAlign: 'center',
+    flexShrink: 1,
+  },
+  pillLabelActive: {
+    fontWeight: '700',
+  },
+  navOuterEmbedded: {
+    backgroundColor: 'transparent',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  navTrackEmbedded: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+    paddingTop: 2,
+  },
+  navItemEmbedded: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: Spacing.xs + 2,
+    paddingHorizontal: 2,
+    minWidth: 0,
+  },
+  navItemContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    maxWidth: '100%',
+  },
+  navDot: {
+    width: 6.5,
+    height: 6.5,
+    borderRadius: 3.25,
+    flexShrink: 0,
+  },
+  navDotActive: {
+    width: 7.5,
+    height: 7.5,
+    borderRadius: 3.75,
+  },
+  navLabel: {
+    fontSize: FontSize.xs,
+    fontWeight: '600',
+    textAlign: 'center',
+    flexShrink: 1,
+  },
+  navLabelActive: {
+    fontWeight: '700',
+  },
+  navIndicatorEmbedded: {
+    width: '56%',
+    height: 2,
+    borderRadius: 999,
+    marginTop: 7,
+  },
+  panel: {
+    borderRadius: BorderRadius.xl,
+    borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  panelWithTopGap: {
+    marginTop: Spacing.sm + 4,
+  },
+  panelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: Spacing.md + 2,
+    paddingVertical: Spacing.sm + 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  panelHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs + 3,
+    flex: 1,
+    minWidth: 0,
+  },
+  panelDotHalo: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  panelDotCore: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  panelModelName: {
+    fontSize: FontSize.xs + 1,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+    flexShrink: 1,
+  },
+  panelBodyWrap: {
+    paddingHorizontal: Spacing.md + 2,
+    paddingVertical: Spacing.md,
+  },
+  panelBodyWrapCompact: {
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.sm + 2,
+  },
+  panelInnerPressed: {
+    opacity: 0.94,
+  },
+  panelBody: {
+    fontSize: FontSize.md,
+    lineHeight: 25,
+    letterSpacing: 0,
+    fontWeight: '400',
+  },
+  panelBodyCompact: {
+    fontSize: FontSize.sm + 1,
+    lineHeight: 23,
+  },
+});
+
+export const SmartFeedAiResponses = memo(SmartFeedAiResponsesComponent);

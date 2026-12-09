@@ -1,4 +1,10 @@
+import 'react-native-gesture-handler';
+import './app/lib/rnCompatPolyfills';
 import { registerRootComponent } from 'expo';
+import { LogBox } from 'react-native';
+
+/** Dependency still uses core SafeAreaView; substring match covers RN / Expo wording changes */
+LogBox.ignoreLogs([/SafeAreaView has been deprecated/i]);
 
 import App from './App';
 

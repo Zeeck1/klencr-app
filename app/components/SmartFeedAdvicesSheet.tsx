@@ -1,0 +1,311 @@
+import React, { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import {
+  View,
+  Modal,
+  Pressable,
+  StyleSheet,
+  useWindowDimensions,
+  Platform,
+} from 'react-native';
+import {
+  Gesture,
+  GestureDetector,
+  GestureHandlerRootView,
+} from 'react-native-gesture-handler';
+import Animated, {
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import { SmartFeedAdvices } from './SmartFeedAdvices';
+import { useTheme } from '../contexts/ThemeContext';
+import { BorderRadius, Spacing } from '../constants/theme';
+import type { AiAnswer } from '../types/database';
+
+type SmartFeedAdvicesSheetProps = {
+  visible: boolean;
+  onClose: () => void;
+  postId: string;
+  adviceCount: number;
+  aiAnswers?: AiAnswer[];
+  blockSiblingPressRef?: React.MutableRefObject<boolean>;
+  onUserPress?: (userId: string) => void;
+  /** Max height as a fraction of screen height (default 0.7). */
+  maxHeightRatio?: number;
+  /**
+   * `modal` — RN Modal (feed cards).
+   * `overlay` — absolute bottom layer without Modal (avoids black backdrop on video scroll).
+   */
+  host?: 'modal' | 'overlay';
+};
+
+function SmartFeedAdvicesSheetComponent({
+  visible,
+  onClose,
+  postId,
+  adviceCount,
+  aiAnswers,
+  blockSiblingPressRef,
+  onUserPress,
+  maxHeightRatio = 0.7,
+  host = 'modal',
+}: SmartFeedAdvicesSheetProps) {
+  const { colors } = useTheme();
+  const { height: windowHeight } = useWindowDimensions();
+  const panelHeight = Math.round(windowHeight * maxHeightRatio);
+
+  const translateY = useSharedValue(0);
+  const scrollOffsetY = useSharedValue(0);
+  const dragStartScrollY = useSharedValue(0);
+  const dragAnchorY = useSharedValue(0);
+  const isDraggingSheet = useSharedValue(false);
+  const closingRef = useRef(false);
+
+  useEffect(() => {
+    if (visible) {
+      closingRef.current = false;
+      translateY.value = 0;
+      scrollOffsetY.value = 0;
+      dragStartScrollY.value = 0;
+      dragAnchorY.value = 0;
+      isDraggingSheet.value = false;
+    }
+  }, [
+    visible,
+    postId,
+    translateY,
+    scrollOffsetY,
+    dragStartScrollY,
+    dragAnchorY,
+    isDraggingSheet,
+  ]);
+
+  const triggerClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    onClose();
+  }, [onClose]);
+
+  const makeHeaderPanGesture = useCallback(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(6)
+        .onUpdate((e) => {
+          translateY.value = Math.max(0, e.translationY);
+        })
+        .onEnd((e) => {
+          const threshold = Math.min(95, panelHeight * 0.2);
+          const shouldClose =
+            e.translationY > threshold || (e.translationY > 28 && e.velocityY > 450);
+          if (shouldClose) {
+            translateY.value = withTiming(panelHeight, { duration: 170 }, (finished) => {
+              if (finished) runOnJS(triggerClose)();
+            });
+          } else {
+            translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
+          }
+        })
+        .onFinalize((_e, success) => {
+          if (!success) {
+            translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
+          }
+        }),
+    [panelHeight, translateY, triggerClose],
+  );
+
+  const handlePanGesture = useMemo(() => makeHeaderPanGesture(), [makeHeaderPanGesture]);
+  const tabHeaderPanGesture = useMemo(() => makeHeaderPanGesture(), [makeHeaderPanGesture]);
+
+  /**
+   * Composed directly with `Gesture.Native()` on the inner `ScrollView` so it runs
+   * simultaneously even when the list has multi-screen scrollable content.
+   */
+  const scrollDismissPanGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .shouldCancelWhenOutside(false)
+        .onBegin(() => {
+          dragStartScrollY.value = scrollOffsetY.value;
+          dragAnchorY.value = 0;
+          isDraggingSheet.value = false;
+        })
+        .onUpdate((e) => {
+          const pullingDown =
+            e.translationY > 4 && Math.abs(e.translationY) > Math.abs(e.translationX);
+
+          if (!isDraggingSheet.value) {
+            if (scrollOffsetY.value <= 2 && pullingDown) {
+              isDraggingSheet.value = true;
+              dragAnchorY.value = e.translationY;
+            }
+            return;
+          }
+
+          if (scrollOffsetY.value > 2 && translateY.value <= 0) {
+            isDraggingSheet.value = false;
+            return;
+          }
+
+          const pull = Math.max(0, e.translationY - dragAnchorY.value);
+          translateY.value = pull;
+        })
+        .onEnd((e) => {
+          if (!isDraggingSheet.value) return;
+          isDraggingSheet.value = false;
+          const pull = Math.max(0, e.translationY - dragAnchorY.value);
+          const threshold = Math.min(95, panelHeight * 0.2);
+          const startedAtTop = dragStartScrollY.value <= 2;
+          const shouldClose =
+            pull > threshold || (startedAtTop && pull > 28 && e.velocityY > 450);
+          if (shouldClose) {
+            translateY.value = withTiming(panelHeight, { duration: 170 }, (finished) => {
+              if (finished) runOnJS(triggerClose)();
+            });
+          } else {
+            translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
+          }
+        })
+        .onFinalize((_e, success) => {
+          if (!success && isDraggingSheet.value) {
+            isDraggingSheet.value = false;
+            translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
+          }
+        }),
+    [
+      dragAnchorY,
+      dragStartScrollY,
+      isDraggingSheet,
+      panelHeight,
+      scrollOffsetY,
+      translateY,
+      triggerClose,
+    ],
+  );
+
+  const panelAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: translateY.value }],
+  }));
+
+  if (!visible) return null;
+
+  const backdrop = (
+    <Pressable
+      style={styles.backdrop}
+      onPress={triggerClose}
+      accessibilityRole="button"
+      accessibilityLabel="Close advices"
+    />
+  );
+
+  const panel = (
+    <Animated.View
+      style={[
+        styles.panel,
+        {
+          backgroundColor: colors.surface,
+          borderColor: colors.borderLight,
+          height: panelHeight,
+        },
+        panelAnimatedStyle,
+      ]}
+    >
+      <GestureDetector gesture={handlePanGesture}>
+        <View style={styles.handleHitArea}>
+          <View style={[styles.handle, { backgroundColor: colors.border }]} />
+        </View>
+      </GestureDetector>
+      <View style={styles.body}>
+        <SmartFeedAdvices
+          postId={postId}
+          adviceCount={adviceCount}
+          aiAnswers={aiAnswers}
+          blockSiblingPressRef={blockSiblingPressRef}
+          onUserPress={onUserPress}
+          presentation="sheet"
+          onClose={triggerClose}
+          sheetHost={host}
+          sheetScrollOffsetY={scrollOffsetY}
+          sheetHeaderPanGesture={tabHeaderPanGesture}
+          sheetScrollDismissGesture={scrollDismissPanGesture}
+        />
+      </View>
+    </Animated.View>
+  );
+
+  if (host === 'overlay') {
+    return (
+      <View style={styles.overlayHost}>
+        {backdrop}
+        {panel}
+      </View>
+    );
+  }
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="slide"
+      statusBarTranslucent
+      {...(Platform.OS === 'ios' ? { presentationStyle: 'overFullScreen' as const } : {})}
+      onRequestClose={triggerClose}
+    >
+      <GestureHandlerRootView style={styles.root}>
+        {backdrop}
+        {panel}
+      </GestureHandlerRootView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    backgroundColor: 'transparent',
+  },
+  overlayHost: {
+    ...StyleSheet.absoluteFill,
+    justifyContent: 'flex-end',
+    backgroundColor: 'transparent',
+    zIndex: 40,
+    elevation: 40,
+  },
+  backdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'transparent',
+  },
+  panel: {
+    width: '100%',
+    flexDirection: 'column',
+    borderTopLeftRadius: BorderRadius.xl + 4,
+    borderTopRightRadius: BorderRadius.xl + 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -6 },
+    shadowOpacity: 0.12,
+    shadowRadius: 16,
+    elevation: 16,
+  },
+  handleHitArea: {
+    width: '100%',
+    paddingTop: Spacing.sm + 2,
+    paddingBottom: Spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  handle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+  },
+  body: {
+    flex: 1,
+    minHeight: 0,
+  },
+});
+
+export const SmartFeedAdvicesSheet = memo(SmartFeedAdvicesSheetComponent);
