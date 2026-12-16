@@ -783,10 +783,12 @@ const styles = StyleSheet.create({
   headerAvatarImage: {
     width: '100%',
     height: '100%',
+    borderRadius: 999,
   },
   headerAvatarPlaceholder: {
     width: '100%',
     height: '100%',
+    borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
   },

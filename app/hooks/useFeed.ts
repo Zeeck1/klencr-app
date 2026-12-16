@@ -3,7 +3,12 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fetchFeed } from '../lib/api';
 import type { QuestionWithAnswers } from '../types/database';
 import { prefetchFeedPostsImages, prefetchNewFeedPageImages } from '../lib/cdn';
-import { subscribePostReactionChanged, type PostReactionPatch } from '../lib/postActions';
+import {
+  subscribePostCommentCountChanged,
+  subscribePostReactionChanged,
+  type PostCommentCountPatch,
+  type PostReactionPatch,
+} from '../lib/postActions';
 
 export type FeedMode = 'explore' | 'following';
 
@@ -70,6 +75,7 @@ export function useFeed(viewerUserId?: string | null) {
   const [exploreRefreshing, setExploreRefreshing] = useState(false);
   const [followingRefreshing, setFollowingRefreshing] = useState(false);
   const [exploreHasMore, setExploreHasMore] = useState(true);
+  const [followingHasMore, setFollowingHasMore] = useState(true);
 
   const explorePageRef = useRef(0);
   const exploreHasMoreRef = useRef(true);
@@ -91,6 +97,7 @@ export function useFeed(viewerUserId?: string | null) {
     setFollowingPosts([]);
     followingPageRef.current = 0;
     followingHasMoreRef.current = true;
+    setFollowingHasMore(true);
     setExplorePosts([]);
     explorePageRef.current = 0;
     exploreHasMoreRef.current = true;
@@ -148,6 +155,7 @@ export function useFeed(viewerUserId?: string | null) {
         pageRef.current = nextPage + 1;
         hasMoreRef.current = rawCount >= FEED_PAGE_SIZE;
         if (mode === 'explore') setExploreHasMore(hasMoreRef.current);
+        else setFollowingHasMore(hasMoreRef.current);
 
         if (toPersist !== null) {
           void writeFeedCache(
@@ -274,50 +282,77 @@ export function useFeed(viewerUserId?: string | null) {
     });
   }, []);
 
-  const patchPostReactions = useCallback((patch: PostReactionPatch) => {
-    const apply = (prev: QuestionWithAnswers[]) => {
-      let changed = false;
-      const next = prev.map((p) => {
-        if (p.id !== patch.postId) return p;
-        changed = true;
-        return {
-          ...p,
-          reaction_counts: patch.reaction_counts,
-          user_reaction: patch.user_reaction,
-        };
+  const patchFeedPosts = useCallback(
+    (apply: (prev: QuestionWithAnswers[]) => QuestionWithAnswers[]) => {
+      setExplorePosts((prev) => {
+        const next = apply(prev);
+        if (next !== prev) {
+          void writeFeedCache(
+            'explore',
+            viewerUserIdRef.current,
+            next,
+            explorePageRef.current,
+            exploreHasMoreRef.current,
+          );
+        }
+        return next;
       });
-      return changed ? next : prev;
-    };
+      setFollowingPosts((prev) => {
+        const next = apply(prev);
+        if (next !== prev) {
+          void writeFeedCache(
+            'following',
+            viewerUserIdRef.current,
+            next,
+            followingPageRef.current,
+            followingHasMoreRef.current,
+          );
+        }
+        return next;
+      });
+    },
+    [],
+  );
 
-    setExplorePosts((prev) => {
-      const next = apply(prev);
-      if (next !== prev) {
-        void writeFeedCache(
-          'explore',
-          viewerUserIdRef.current,
-          next,
-          explorePageRef.current,
-          exploreHasMoreRef.current,
-        );
-      }
-      return next;
-    });
-    setFollowingPosts((prev) => {
-      const next = apply(prev);
-      if (next !== prev) {
-        void writeFeedCache(
-          'following',
-          viewerUserIdRef.current,
-          next,
-          followingPageRef.current,
-          followingHasMoreRef.current,
-        );
-      }
-      return next;
-    });
-  }, []);
+  const patchPostReactions = useCallback(
+    (patch: PostReactionPatch) => {
+      patchFeedPosts((prev) => {
+        let changed = false;
+        const next = prev.map((p) => {
+          if (p.id !== patch.postId) return p;
+          changed = true;
+          return {
+            ...p,
+            reaction_counts: patch.reaction_counts,
+            user_reaction: patch.user_reaction,
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [patchFeedPosts],
+  );
+
+  const patchPostCommentCount = useCallback(
+    (patch: PostCommentCountPatch) => {
+      patchFeedPosts((prev) => {
+        let changed = false;
+        const next = prev.map((p) => {
+          if (p.id !== patch.postId || p.comment_count === patch.commentCount) return p;
+          changed = true;
+          return {
+            ...p,
+            comment_count: patch.commentCount,
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [patchFeedPosts],
+  );
 
   useEffect(() => subscribePostReactionChanged(patchPostReactions), [patchPostReactions]);
+  useEffect(() => subscribePostCommentCountChanged(patchPostCommentCount), [patchPostCommentCount]);
 
   return {
     explorePosts,
@@ -327,6 +362,7 @@ export function useFeed(viewerUserId?: string | null) {
     exploreRefreshing,
     followingRefreshing,
     exploreHasMore,
+    followingHasMore,
     refresh,
     loadMore,
     primeFollowing,

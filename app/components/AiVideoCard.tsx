@@ -33,6 +33,7 @@ export function AiVideoCard({ url, label, isDark, colors }: AiVideoCardProps) {
   const posterUrl = useMemo(() => getVideoPosterUrl(url), [url]);
   const platform = useMemo(() => getVideoPlatformLabel(url), [url]);
   const directFile = useMemo(() => isDirectVideoFile(url), [url]);
+  const displayPlatform = platform.toLowerCase().includes('tiktok') ? 'Video' : platform;
   const title = label?.trim() || meta.title;
 
   const [posterLoading, setPosterLoading] = useState(Boolean(posterUrl));
@@ -145,13 +146,13 @@ export function AiVideoCard({ url, label, isDark, colors }: AiVideoCardProps) {
           <View style={styles.footerOverlay} pointerEvents="none">
             <View style={styles.platformBadge}>
               <Ionicons name="videocam" size={12} color="#fff" />
-              <Text style={styles.platformText}>{platform}</Text>
+              <Text style={styles.platformText}>{displayPlatform}</Text>
             </View>
             <Text style={styles.title} numberOfLines={2}>
               {title}
             </Text>
             <Text style={styles.subtitle} numberOfLines={1}>
-              {directFile ? 'Tap to play inline' : `Tap to open on ${platform}`}
+              {directFile ? 'Tap to play' : 'Tap to watch'}
             </Text>
           </View>
         ) : null}
@@ -168,16 +169,18 @@ export function AiVideoCard({ url, label, isDark, colors }: AiVideoCardProps) {
 
 const styles = StyleSheet.create({
   card: {
+    width: '72%',
+    maxWidth: 260,
     borderWidth: 1,
-    borderRadius: BorderRadius.lg + 2,
+    borderRadius: BorderRadius.xl,
     marginTop: Spacing.sm,
     overflow: 'hidden',
   },
   mediaWrap: {
     width: '100%',
-    minHeight: 188,
-    maxHeight: 280,
-    aspectRatio: 16 / 9,
+    minHeight: 220,
+    maxHeight: 360,
+    aspectRatio: 9 / 14,
     position: 'relative',
     alignItems: 'center',
     justifyContent: 'center',

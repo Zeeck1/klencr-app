@@ -13,6 +13,61 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
+const STRIPE_WEBHOOK_TOLERANCE_SEC = 300;
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/** Verifies Stripe's `stripe-signature` header (HMAC-SHA256 + replay window) using Web Crypto. */
+async function verifyStripeWebhookSignature(
+  payload: string,
+  sigHeader: string,
+  secret: string,
+): Promise<boolean> {
+  if (!secret || !sigHeader) return false;
+  const parts = sigHeader.split(',').map((p) => p.trim());
+  let timestamp: number | null = null;
+  const v1Sigs: string[] = [];
+
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = part.slice(0, eqIdx).trim();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k === 't') {
+      const parsed = Number(v);
+      if (Number.isFinite(parsed)) timestamp = parsed;
+    } else if (k === 'v1' && v) {
+      v1Sigs.push(v.toLowerCase());
+    }
+  }
+
+  if (timestamp == null || v1Sigs.length === 0) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - timestamp) > STRIPE_WEBHOOK_TOLERANCE_SEC) return false;
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signedPayload = `${timestamp}.${payload}`;
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(signedPayload));
+  const expectedHex = Array.from(new Uint8Array(mac))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  return v1Sigs.some((sig) => timingSafeEqualHex(sig, expectedHex));
+}
+
 async function stripeRequest(path: string, options: RequestInit = {}) {
   const res = await fetch(`https://api.stripe.com/v1${path}`, {
     ...options,
@@ -38,9 +93,18 @@ serve(async (req) => {
   if (stripeSignature) {
     try {
       const body = await req.text();
+      const verified = await verifyStripeWebhookSignature(
+        body,
+        stripeSignature,
+        STRIPE_WEBHOOK_SECRET ?? '',
+      );
+      if (!verified) {
+        return new Response(JSON.stringify({ error: 'Invalid webhook signature' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
 
-      // In production, verify the webhook signature using Stripe's library.
-      // For Deno Edge Functions, parse the event directly and verify via API.
       const event = JSON.parse(body);
 
       switch (event.type) {
@@ -99,7 +163,8 @@ serve(async (req) => {
         headers: { 'Content-Type': 'application/json' },
       });
     } catch (e) {
-      return new Response(JSON.stringify({ error: String(e) }), {
+      console.error('stripe-webhook error:', String(e));
+      return new Response(JSON.stringify({ error: 'Webhook processing failed' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' },
       });

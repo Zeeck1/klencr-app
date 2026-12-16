@@ -124,6 +124,8 @@ function SmartFeedSlideComponent({
   const openMenuRef = useRef<(() => void) | null>(null);
   const internalOpenAdvicesRef = useRef<(() => void) | null>(null);
   const openAdvicesRef = externalOpenAdvicesRef ?? internalOpenAdvicesRef;
+  const imageViewerOpenRef = useRef(false);
+  const imageViewerCooldownUntilRef = useRef(0);
   const hasUserScrolledRef = useRef(false);
   const pinnedPostIdRef = useRef<string | null>(null);
   const layoutMetricsRef = useRef<
@@ -298,6 +300,9 @@ function SmartFeedSlideComponent({
         onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: () => false,
         onMoveShouldSetPanResponderCapture: (_, gs) => {
+          if (imageViewerOpenRef.current || Date.now() < imageViewerCooldownUntilRef.current) {
+            return false;
+          }
           if (!swipeDownToAdviceRef.current) return false;
           if (gs.dy >= -SWIPE_UP_ADVICE_CAPTURE_PX) return false;
           if (Math.abs(gs.dy) <= Math.abs(gs.dx) * SWIPE_UP_ADVICE_AXIS_RATIO) return false;
@@ -307,6 +312,9 @@ function SmartFeedSlideComponent({
         onPanResponderTerminationRequest: () => false,
         onPanResponderRelease: (_, gs) => {
           startedOnHeroRef.current = false;
+          if (imageViewerOpenRef.current || Date.now() < imageViewerCooldownUntilRef.current) {
+            return;
+          }
           if (!swipeDownToAdviceRef.current) return;
           const verticalDominant =
             Math.abs(gs.dy) > Math.abs(gs.dx) * (SWIPE_UP_ADVICE_AXIS_RATIO - 0.1);
@@ -324,6 +332,14 @@ function SmartFeedSlideComponent({
       }),
     [hasStickyMedia, isScrollAtBottom, openAdvicesRef],
   );
+
+  const handlePhotoViewerVisibleChange = useCallback((visible: boolean) => {
+    imageViewerOpenRef.current = visible;
+    startedOnHeroRef.current = false;
+    if (!visible) {
+      imageViewerCooldownUntilRef.current = Date.now() + 350;
+    }
+  }, []);
 
   const handleVideoTap = useCallback(
     (positionMs: number) => {
@@ -409,6 +425,7 @@ function SmartFeedSlideComponent({
               onToggleGrid={onToggleTextQuad}
               gridActive={smartSlideTextQuadActive}
               leaderboardRank={leaderboardRank}
+              onViewerVisibleChange={handlePhotoViewerVisibleChange}
             />
           )}
         </Animated.View>

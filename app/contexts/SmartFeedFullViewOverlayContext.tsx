@@ -2,7 +2,10 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { useIsFocused, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { SmartFeedFullViewVideoSheet } from '../components/SmartFeedFullViewVideoSheet';
+import { SmartFeedAdvicesSheet } from '../components/SmartFeedAdvicesSheet';
+import { SmartFeedAdvicesOverlayProvider } from './SmartFeedAdvicesOverlayContext';
 import {
+  isSmartFeedCardFirstFrameReady,
   resumeSmartFeedVideoStream,
   subscribeSmartFeedCardFirstFrame,
   suspendSmartFeedVideoStream,
@@ -25,8 +28,8 @@ type SmartFeedFullViewOverlayContextValue = {
   closeFullViewVideo: () => void;
 };
 
-const noopOpen = () => {};
-const noopClose = () => {};
+const noopOpen = () => { };
+const noopClose = () => { };
 
 const SmartFeedFullViewOverlayContext = createContext<SmartFeedFullViewOverlayContextValue>({
   isFullViewOpen: false,
@@ -66,6 +69,12 @@ export function SmartFeedFullViewOverlayProvider({ children }: { children: React
   const prepareCardTakeover = useCallback(
     (postId: string) => {
       cancelPendingTakeover();
+      if (isSmartFeedCardFirstFrameReady(postId)) {
+        // Card VideoView is already live underneath (hidden via opacity: 0); keep it hidden
+        // until the full-view sheet lands and unmounts so nothing shows in the background.
+        cardReadyForOverlayRef.current = true;
+        return;
+      }
       const unsub = subscribeSmartFeedCardFirstFrame(postId, () => {
         cardReadyForOverlayRef.current = true;
       });
@@ -81,8 +90,9 @@ export function SmartFeedFullViewOverlayProvider({ children }: { children: React
    */
   const finishLandingOnCard = useCallback(
     (postId: string) => {
-      if (cardReadyForOverlayRef.current) {
+      if (cardReadyForOverlayRef.current || isSmartFeedCardFirstFrameReady(postId)) {
         dismissNow();
+        resumeSmartFeedVideoStream();
         return;
       }
       if (!cleanupTakeoverRef.current) {
@@ -155,7 +165,24 @@ export function SmartFeedFullViewOverlayProvider({ children }: { children: React
         closeFullViewVideo: closeImmediateFromExternal,
       }}
     >
-      {children}
+      <SmartFeedAdvicesOverlayProvider
+        renderOverlay={(sheet) => (
+          <SmartFeedAdvicesSheet
+            key={sheet.id}
+            visible
+            host="overlay"
+            postId={sheet.postId}
+            adviceCount={sheet.adviceCount}
+            aiAnswers={sheet.aiAnswers}
+            blockSiblingPressRef={sheet.blockSiblingPressRef}
+            onUserPress={sheet.onUserPress}
+            onClose={sheet.onClose}
+            maxHeightRatio={sheet.maxHeightRatio}
+          />
+        )}
+      >
+        {children}
+      </SmartFeedAdvicesOverlayProvider>
       {overlay ? (
         <SmartFeedFullViewVideoOverlayHost
           key={`${overlay.post.id}:${overlay.openKey}`}

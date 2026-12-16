@@ -1,26 +1,38 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
   TextInput,
   TouchableOpacity,
   ScrollView,
+  Animated,
   Alert,
   ActivityIndicator,
   StyleSheet,
   Platform,
   KeyboardAvoidingView,
+  Keyboard,
   useWindowDimensions,
   Switch,
+  type NativeSyntheticEvent,
+  type NativeScrollEvent,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation, useFocusEffect } from '@react-navigation/native';
+import {
+  useNavigation,
+  useFocusEffect,
+  usePreventRemove,
+  CommonActions,
+  type NavigationAction,
+} from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import ImageView from 'react-native-image-viewing';
-import { AnswerCard } from '../components/AnswerCard';
+import { AnswerCardSkeleton } from '../components/SkeletonLoader';
+import { ExpandableAiResponseText } from '../components/ExpandableAiResponseText';
 import { makeImageViewerHeader } from '../components/ImageViewerSafeHeader';
 import { useQuestion } from '../hooks/useQuestion';
 import { useAuth } from '../contexts/AuthContext';
@@ -28,12 +40,19 @@ import { useTheme } from '../contexts/ThemeContext';
 import type { RootStackParamList } from '../navigation/types';
 import type { PostVisibility } from '../types/database';
 import type { AiModelName } from '../types/models';
-import { AI_MODELS, AI_MODEL_ORDER, MODEL_BRAND, getEffectiveDailyAiQuestionLimit, getEffectiveDailyVideoPostLimit, getModelAccent, getModelAccentBg } from '../types/models';
-import { VIDEO_MAX_DURATION_LABEL } from '../constants/video';
+import {
+  AI_MODELS,
+  AI_MODEL_ORDER,
+  MODEL_BRAND,
+  getEffectiveDailyAiQuestionLimit,
+  getEffectiveDailyVideoPostLimit,
+  getModelAccent,
+} from '../types/models';
 import { pickAndPrepareVideo, type PreparedVideo } from '../lib/videoUpload';
 import { CreateVideoPreview } from '../components/CreateVideoPreview';
 import { CreateQuestionMediaRecap } from '../components/CreateQuestionMediaRecap';
 import { getDailyVideoPostCount, getSmartfeedNormalAiQuota } from '../lib/api';
+import { prepareAiResponseText, resolveAiAnswerDisplay } from '../lib/decodeHtmlEntities';
 import { useSubscription } from '../hooks/useSubscription';
 import { PremiumUpgradeModal } from '../components/PremiumUpgradeModal';
 import { APP_PREMIUM_NAME } from '../constants/appBranding';
@@ -54,11 +73,40 @@ import { RewardedAdsGateModal } from '../components/RewardedAdsGateModal';
 import { rewardedAdsGateCopy } from '../constants/rewardedAds';
 import { requiresRewardedAdsForUpload, useRewardedAdsGate } from '../hooks/useRewardedAdsGate';
 
-/** When true, UI hints that image asks skip daily quota (must match edge function testing flag). */
 const IMAGE_QUOTA_TESTING = true;
+const UPLOAD_PREVIEW_MAX_HEIGHT = 340;
 
-/** Max height for upload preview; width follows card. Image uses contain so nothing is cropped. */
-const UPLOAD_PREVIEW_MAX_HEIGHT = 440;
+const COMPOSE_STEPS = [
+  { key: 'write', label: 'Write' },
+  { key: 'models', label: 'Models' },
+  { key: 'options', label: 'Options' },
+] as const;
+
+const VISIBILITY_OPTIONS: ReadonlyArray<{
+  v: PostVisibility;
+  title: string;
+  sub: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  {
+    v: 'public',
+    title: 'Public',
+    sub: 'Anyone in Smart Feed & on your profile',
+    icon: 'globe-outline',
+  },
+  {
+    v: 'followers',
+    title: SocialLabels.hooked,
+    sub: 'Only people who hooked you',
+    icon: 'people-outline',
+  },
+  {
+    v: 'private',
+    title: 'Private',
+    sub: 'Only visible to you on your profile',
+    icon: 'lock-closed-outline',
+  },
+];
 
 export function CreateQuestionScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList, 'CreateQuestion'>>();
@@ -67,10 +115,8 @@ export function CreateQuestionScreen() {
   const dailyAiLimit = getEffectiveDailyAiQuestionLimit(user);
   const dailyVideoLimit = getEffectiveDailyVideoPostLimit(user);
   const { loading: subscribeLoading, subscribe } = useSubscription(isPremium);
-  const {
-    refresh: refreshPremiumAiUsage,
-    isExhausted: premiumAiExhausted,
-  } = usePremiumAiUsage(isPremium);
+  const { refresh: refreshPremiumAiUsage, isExhausted: premiumAiExhausted } =
+    usePremiumAiUsage(isPremium);
   const [premiumModalOpen, setPremiumModalOpen] = useState(false);
   const { tier: modelTier, setTier: setModelTier } = useAiModelTier(isPremium);
   const [preparedVideo, setPreparedVideo] = useState<PreparedVideo | null>(null);
@@ -83,22 +129,51 @@ export function CreateQuestionScreen() {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
+
   const [question, setQuestion] = useState('');
   const [imageUri, setImageUri] = useState<string | null>(null);
   const [uploadPreviewAspect, setUploadPreviewAspect] = useState<number | null>(null);
   const [uploadPreviewBoxW, setUploadPreviewBoxW] = useState(0);
   const [uploadImageViewerVisible, setUploadImageViewerVisible] = useState(false);
   const [surprisedMode, setSurprisedMode] = useState(false);
-  /** AI models the user wants to ask. Defaults to all four, must keep at least one selected. */
   const [selectedModels, setSelectedModels] = useState<Set<AiModelName>>(
     () => new Set<AiModelName>(['claude', 'chatgpt', 'gemini', 'grok']),
   );
-  /** Optional instruction that focuses how the AI should answer (system prompt). */
   const [aiInstruction, setAiInstruction] = useState('');
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [postVisibility, setPostVisibility] = useState<PostVisibility>('public');
+  const [composeStep, setComposeStep] = useState(0);
+  const [showMinLengthHint, setShowMinLengthHint] = useState(false);
+  const [activeAnswerIndex, setActiveAnswerIndex] = useState(0);
+
+  const composePagerRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const answersPagerRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const questionInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const composeScrollX = useRef(new Animated.Value(0)).current;
   const prevQuestionIdRef = useRef<string | null>(null);
-  const { questionId, answers, loadingModels, error, submitting, publishing, uploadingImage, submittedMedia, submit, publish, discard, reset } = useQuestion();
+
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      headerShown: false,
+      headerBackButtonMenuEnabled: false,
+    });
+  }, [navigation]);
+
+  const {
+    questionId,
+    answers,
+    loadingModels,
+    error,
+    submitting,
+    publishing,
+    uploadingImage,
+    submittedMedia,
+    submit,
+    publish,
+    discard,
+    reset,
+  } = useQuestion();
+
   const {
     visible: rewardedAdsVisible,
     required: rewardedAdsRequired,
@@ -116,26 +191,24 @@ export function CreateQuestionScreen() {
     () => AI_MODEL_ORDER.filter((m) => selectedModels.has(m)),
     [selectedModels],
   );
-  const modelGridRows = useMemo(
-    () => [AI_MODEL_ORDER.slice(0, 2), AI_MODEL_ORDER.slice(2, 4)] as const,
-    [],
-  );
   const allDone = loadingModels.length === 0 && hasAnswers;
-  const charProgress = Math.min(1, question.length / 500);
   const videosRemaining = Math.max(0, dailyVideoLimit - videosUsedToday);
 
   const hasMedia = imageUri != null || preparedVideo != null;
   const hasCaption = question.trim().length >= 3;
-  const captionTooShort = hasMedia && !hasCaption;
+  const captionTooShort = (hasMedia || showMinLengthHint) && !hasCaption;
+
+  const quotaBlocked =
+    (usesNormalAiDailyQuota && normalAiRemaining <= 0) ||
+    Boolean(preparedVideo && isPremium && modelTier === 'latest' && videosRemaining <= 0) ||
+    (isPremium && premiumAiExhausted);
 
   const canSubmit =
     hasCaption &&
     !submitting &&
     !uploadingImage &&
     selectedModels.size > 0 &&
-    !(usesNormalAiDailyQuota && normalAiRemaining <= 0) &&
-    !(preparedVideo && isPremium && modelTier === 'latest' && videosRemaining <= 0) &&
-    !(isPremium && premiumAiExhausted);
+    !quotaBlocked;
 
   useFocusEffect(
     useCallback(() => {
@@ -185,7 +258,7 @@ export function CreateQuestionScreen() {
     setSelectedModels((prev) => {
       const next = new Set(prev);
       if (next.has(m)) {
-        if (next.size === 1) return prev; // must keep at least one
+        if (next.size === 1) return prev;
         next.delete(m);
       } else {
         next.add(m);
@@ -209,14 +282,67 @@ export function CreateQuestionScreen() {
   useEffect(() => {
     if (prevQuestionIdRef.current && !questionId) {
       setSurprisedMode(false);
+      setComposeStep(0);
+      setActiveAnswerIndex(0);
+    }
+    if (!prevQuestionIdRef.current && questionId) {
+      setActiveAnswerIndex(0);
     }
     prevQuestionIdRef.current = questionId;
   }, [questionId]);
 
+  useEffect(() => {
+    if (hasCaption && showMinLengthHint) {
+      setShowMinLengthHint(false);
+    }
+  }, [hasCaption, showMinLengthHint]);
+
   const uploadPreviewBoxHeight =
     uploadPreviewBoxW > 0
       ? Math.min(uploadPreviewBoxW / (uploadPreviewAspect ?? 4 / 3), UPLOAD_PREVIEW_MAX_HEIGHT)
-      : Math.min(280 / (uploadPreviewAspect ?? 4 / 3), UPLOAD_PREVIEW_MAX_HEIGHT);
+      : Math.min(260 / (uploadPreviewAspect ?? 4 / 3), UPLOAD_PREVIEW_MAX_HEIGHT);
+
+  const goToComposeStep = useCallback(
+    (stepIndex: number) => {
+      const clamped = Math.max(0, Math.min(COMPOSE_STEPS.length - 1, stepIndex));
+      Keyboard.dismiss();
+      setComposeStep(clamped);
+      composePagerRef.current?.scrollTo({ x: clamped * windowWidth, animated: true });
+    },
+    [windowWidth],
+  );
+
+  const handleComposeMomentumEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, windowWidth));
+      const clamped = Math.max(0, Math.min(COMPOSE_STEPS.length - 1, idx));
+      if (clamped !== composeStep) {
+        Keyboard.dismiss();
+        setComposeStep(clamped);
+      }
+    },
+    [composeStep, windowWidth],
+  );
+
+  const goToAnswerSlide = useCallback(
+    (idx: number) => {
+      const clamped = Math.max(0, Math.min(selectedModelList.length - 1, idx));
+      setActiveAnswerIndex(clamped);
+      answersPagerRef.current?.scrollTo({ x: clamped * windowWidth, animated: true });
+    },
+    [selectedModelList.length, windowWidth],
+  );
+
+  const handleAnswersMomentumEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, windowWidth));
+      const clamped = Math.max(0, Math.min(selectedModelList.length - 1, idx));
+      if (clamped !== activeAnswerIndex) {
+        setActiveAnswerIndex(clamped);
+      }
+    },
+    [activeAnswerIndex, selectedModelList.length, windowWidth],
+  );
 
   const pickImage = async () => {
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -275,8 +401,15 @@ export function CreateQuestionScreen() {
   }, []);
 
   const handleSubmit = async () => {
+    if (!hasCaption) {
+      setShowMinLengthHint(true);
+      goToComposeStep(0);
+      setTimeout(() => questionInputRef.current?.focus(), 220);
+      return;
+    }
     if (!canSubmit) return;
 
+    Keyboard.dismiss();
     let rewardedAdCount = 0;
     if (requiresRewardedAdsForUpload(isPremium, hasMedia)) {
       const watched = await requestRewardedAds(selectedModelList.length);
@@ -305,6 +438,141 @@ export function CreateQuestionScreen() {
     }
   };
 
+  const handleNextOrSubmit = () => {
+    if (composeStep === 0 && !hasCaption) {
+      setShowMinLengthHint(true);
+      questionInputRef.current?.focus();
+      return;
+    }
+    if (composeStep < COMPOSE_STEPS.length - 1) {
+      goToComposeStep(composeStep + 1);
+      return;
+    }
+    void handleSubmit();
+  };
+
+  const [allowExit, setAllowExit] = useState(false);
+  const [pendingExitAction, setPendingExitAction] = useState<NavigationAction | null>(null);
+  const promptOpenRef = useRef(false);
+
+  const hasUnsavedDraft =
+    !questionId &&
+    (question.length > 0 ||
+      imageUri != null ||
+      preparedVideo != null ||
+      aiInstruction.length > 0);
+
+  const shouldPreventRemove = !allowExit && (Boolean(questionId) || hasUnsavedDraft);
+
+  useEffect(() => {
+    if (!allowExit || !pendingExitAction) return;
+    const action = pendingExitAction;
+    setPendingExitAction(null);
+    navigation.dispatch(action);
+  }, [allowExit, navigation, pendingExitAction]);
+
+  const confirmExitWithAction = useCallback(
+    (action: NavigationAction) => {
+      if (promptOpenRef.current) return;
+      promptOpenRef.current = true;
+      Keyboard.dismiss();
+
+      if (questionId) {
+        Alert.alert(
+          'Discard question?',
+          'This action cannot be undone.',
+          [
+            {
+              text: 'Cancel',
+              style: 'cancel',
+              onPress: () => {
+                promptOpenRef.current = false;
+              },
+            },
+            {
+              text: 'Discard',
+              style: 'destructive',
+              onPress: async () => {
+                promptOpenRef.current = false;
+                await discard();
+                setAllowExit(true);
+                setPendingExitAction(action);
+              },
+            },
+          ],
+          {
+            onDismiss: () => {
+              promptOpenRef.current = false;
+            },
+          },
+        );
+        return;
+      }
+
+      Alert.alert(
+        'Are you sure you want to leave?',
+        'Your draft will be lost if you leave this page.',
+        [
+          {
+            text: 'Stay',
+            style: 'cancel',
+            onPress: () => {
+              promptOpenRef.current = false;
+            },
+          },
+          {
+            text: 'Leave',
+            style: 'destructive',
+            onPress: () => {
+              promptOpenRef.current = false;
+              setAllowExit(true);
+              setPendingExitAction(action);
+            },
+          },
+        ],
+        {
+          onDismiss: () => {
+            promptOpenRef.current = false;
+          },
+        },
+      );
+    },
+    [discard, questionId],
+  );
+
+  usePreventRemove(shouldPreventRemove, ({ data }) => {
+    confirmExitWithAction(data.action);
+  });
+
+  // Disable the native iOS swipe-back while a draft exists so the screen never slides away;
+  // a custom left-edge swipe below shows the leave alert instead.
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      gestureEnabled: !shouldPreventRemove,
+      fullScreenGestureEnabled: false,
+    });
+  }, [navigation, shouldPreventRemove]);
+
+  const edgeSwipeHandlerRef = useRef<() => void>(() => {});
+  edgeSwipeHandlerRef.current = () => {
+    if (promptOpenRef.current) return;
+    confirmExitWithAction(CommonActions.goBack());
+  };
+
+  const edgeSwipeGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .runOnJS(true)
+        .activeOffsetX(14)
+        .failOffsetY([-20, 20])
+        .onEnd((e) => {
+          if (e.translationX > 60 || e.velocityX > 500) {
+            edgeSwipeHandlerRef.current();
+          }
+        }),
+    [],
+  );
+
   const handlePublish = async () => {
     await publish(surprisedMode, postVisibility);
     const body =
@@ -313,424 +581,411 @@ export function CreateQuestionScreen() {
         : postVisibility === 'followers'
           ? 'Only people who hooked you will see it in Hooking and on your profile.'
           : 'Only you can see it on your profile. It will not appear in Explore or Hooking.';
-    Alert.alert('Published!', body, [{ text: 'OK', onPress: () => navigation.goBack() }]);
-  };
-
-  const handleDiscard = () => {
-    Alert.alert('Discard question?', 'This action cannot be undone.', [
-      { text: 'Cancel', style: 'cancel' },
+    Alert.alert('Published!', body, [
       {
-        text: 'Discard',
-        style: 'destructive',
-        onPress: async () => {
-          await discard();
-          navigation.goBack();
+        text: 'OK',
+        onPress: () => {
+          setAllowExit(true);
+          setPendingExitAction(CommonActions.goBack());
         },
       },
     ]);
   };
 
+  const handleDiscard = useCallback(() => {
+    confirmExitWithAction(CommonActions.goBack());
+  }, [confirmExitWithAction]);
+
+  const handleCloseScreen = () => {
+    Keyboard.dismiss();
+    if (!shouldPreventRemove) {
+      navigation.goBack();
+      return;
+    }
+    confirmExitWithAction(CommonActions.goBack());
+  };
+
+  const dividerColor = isDark ? 'rgba(255,255,255,0.09)' : colors.borderLight;
+  const softFill = isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.035)';
+
   if (error) {
     return (
-      <View style={[styles.errorRoot, { backgroundColor: colors.background, paddingTop: insets.top }]}>
-        <View
-          style={[
-            styles.errorCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.borderLight,
-              shadowColor: colors.black,
-            },
-          ]}
+      <View
+        style={[
+          styles.errorRoot,
+          { backgroundColor: colors.background, paddingTop: insets.top + Spacing.lg },
+        ]}
+      >
+        <Ionicons name="alert-circle-outline" size={44} color={colors.error} />
+        <Text style={[styles.errorTitle, { color: colors.text }]}>Something went wrong</Text>
+        <Text style={[styles.errorBody, { color: colors.textSecondary }]}>{error}</Text>
+        <TouchableOpacity
+          style={[styles.errorCta, { backgroundColor: colors.primary }]}
+          onPress={reset}
+          activeOpacity={0.9}
         >
-          <Text style={[styles.errorTitle, { color: colors.text }]}>Something went wrong</Text>
-          <Text style={[styles.errorBody, { color: colors.textSecondary }]}>{error}</Text>
-          <TouchableOpacity
-            style={[styles.errorCta, { backgroundColor: colors.primary }]}
-            onPress={reset}
-            activeOpacity={0.9}
-          >
-            <Text style={[styles.errorCtaText, { color: colors.white }]}>Try again</Text>
-          </TouchableOpacity>
-        </View>
+          <Text style={styles.errorCtaText}>Try again</Text>
+        </TouchableOpacity>
       </View>
     );
   }
+
+  const indicatorWidth = Math.max(40, (windowWidth - Spacing.xl * 2) / COMPOSE_STEPS.length);
+  const indicatorTranslateX = composeScrollX.interpolate({
+    inputRange: [0, windowWidth * (COMPOSE_STEPS.length - 1)],
+    outputRange: [0, indicatorWidth * (COMPOSE_STEPS.length - 1)],
+    extrapolate: 'clamp',
+  });
+
+  const quotaText = usesNormalAiDailyQuota
+    ? normalAiQuotaLoading
+      ? 'Normal AI'
+      : formatSmartfeedNormalAiQuotaLabel(normalAiQuota)
+    : imageUri && IMAGE_QUOTA_TESTING
+      ? 'Image · Unlimited'
+      : `${isPremium ? 'Pro' : 'Free'} · ${limit}/day`;
+
+  const selectedVisibilityObj =
+    VISIBILITY_OPTIONS.find((o) => o.v === postVisibility) ?? VISIBILITY_OPTIONS[0];
 
   return (
     <KeyboardAvoidingView
       style={[styles.root, { backgroundColor: colors.background }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView
-        contentContainerStyle={[
-          styles.scrollContent,
-          { paddingBottom: insets.bottom + Spacing.xxxl + 24, paddingTop: Spacing.md },
+      {/* ── Minimal Full-Screen Top Bar ── */}
+      <View
+        style={[
+          styles.topBar,
+          {
+            paddingTop: insets.top + Spacing.xs,
+            borderBottomColor: dividerColor,
+          },
         ]}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
       >
-        <View style={styles.screenPad}>
-          <View style={styles.heroWrap}>
-            <View
-              pointerEvents="none"
-              style={[
-                styles.heroOrb,
-                {
-                  width: windowWidth * 0.85,
-                  height: windowWidth * 0.85,
-                  borderRadius: windowWidth * 0.425,
-                  backgroundColor: colors.primary,
-                  opacity: isDark ? 0.12 : 0.14,
-                  top: -windowWidth * 0.35,
-                  right: -windowWidth * 0.2,
-                },
-              ]}
-            />
-            <View
-              pointerEvents="none"
-              style={[
-                styles.heroOrb,
-                {
-                  width: windowWidth * 0.55,
-                  height: windowWidth * 0.55,
-                  borderRadius: windowWidth * 0.275,
-                  backgroundColor: colors.secondary,
-                  opacity: isDark ? 0.1 : 0.12,
-                  top: 8,
-                  left: -windowWidth * 0.18,
-                },
-              ]}
-            />
-          </View>
+        <View style={styles.topBarRow}>
+          <TouchableOpacity
+            onPress={handleCloseScreen}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            style={styles.topIconBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Close"
+          >
+            <Ionicons name="close" size={24} color={colors.text} />
+          </TouchableOpacity>
+
+          {!questionId ? (
+            <Text style={[styles.topQuotaText, { color: colors.textTertiary }]} numberOfLines={1}>
+              {quotaText}
+            </Text>
+          ) : (
+            <Text style={[styles.topTitleText, { color: colors.text }]}>
+              {surprisedMode ? 'Surprised!' : 'Answers'}
+            </Text>
+          )}
+
+          {questionId && allDone ? (
+            <TouchableOpacity
+              onPress={handleDiscard}
+              disabled={publishing}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              style={styles.topIconBtnRight}
+              accessibilityRole="button"
+              accessibilityLabel="Discard"
+            >
+              <Ionicons name="trash-outline" size={20} color={colors.error} />
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.topIconPlaceholder} />
+          )}
         </View>
 
+        {/* Minimal Underline Step Tabs */}
         {!questionId ? (
-          <>
-            <View
-              style={[
-                styles.composeCurvedCard,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.borderLight,
-                  shadowColor: colors.black,
-                },
-              ]}
-            >
-              <View style={styles.composeCurvedInner}>
-                <View style={styles.profileRowInCard}>
-                  {user?.avatar_url ? (
-                    <Image source={{ uri: user.avatar_url }} style={styles.profileAvatarImage} contentFit="cover" cachePolicy="memory-disk" />
-                  ) : (
-                    <View style={[styles.profileAvatarFallback, { backgroundColor: colors.primary }]}>
-                      <Text style={[styles.profileAvatarLetter, { color: colors.white }]}>
-                        {(user?.display_name ?? 'U')[0].toUpperCase()}
-                      </Text>
-                    </View>
-                  )}
-                  <View style={styles.profileMeta}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                      <Text style={[styles.profileName, { color: colors.text, flexShrink: 1 }]} numberOfLines={1}>
-                        {user?.display_name ?? 'You'}
-                      </Text>
-                      {isPremium ? <PremiumBlueMark size={18} style={{ flexShrink: 0 }} /> : null}
-                    </View>
-                    {user?.email ? (
-                      <Text style={[styles.profileUsername, { color: colors.textTertiary }]} numberOfLines={1}>
-                        @{user.email.split('@')[0]}
-                      </Text>
-                    ) : null}
-                  </View>
-                </View>
-
-                <View style={[styles.tierPillInCard, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderLight }]}>
-                  <Text style={[styles.tierPillText, { color: colors.textSecondary }]}>
-                    {usesNormalAiDailyQuota
-                      ? normalAiQuotaLoading
-                        ? 'Normal AI · loading quota…'
-                        : formatSmartfeedNormalAiQuotaLabel(normalAiQuota)
-                      : imageUri && IMAGE_QUOTA_TESTING
-                        ? `${isPremium ? 'Premium' : 'Free'} · Image asks: no daily limit (testing)`
-                        : `${isPremium ? 'Premium' : 'Free'} · ${limit} question${limit > 1 ? 's' : ''}/day`}
-                  </Text>
-                </View>
-
-                <View style={[styles.composeCurveDivider, { backgroundColor: colors.borderLight }]} />
-
-                <View style={styles.whiteboardInCard}>
-                  {preparedVideo ? (
-                    <CreateVideoPreview
-                      video={preparedVideo}
-                      videosUsedToday={videosUsedToday}
-                      dailyVideoLimit={dailyVideoLimit}
-                      quotaLoading={videoQuotaLoading}
-                      weeklyQuota={usesNormalAiDailyQuota ? normalAiQuota : null}
-                      weeklyQuotaLoading={normalAiQuotaLoading}
-                      onRemove={clearVideo}
-                    />
-                  ) : null}
-
-                  {imageUri ? (
-                    <View style={styles.imagePreviewWrap}>
-                      <View
-                        style={{ width: '100%' }}
-                        onLayout={(e) => {
-                          const w = e.nativeEvent.layout.width;
-                          if (w > 0 && Math.abs(w - uploadPreviewBoxW) > 0.5) {
-                            setUploadPreviewBoxW(w);
-                          }
-                        }}
-                      >
-                        <TouchableOpacity
-                          onPress={() => setUploadImageViewerVisible(true)}
-                          activeOpacity={0.92}
-                          accessibilityRole="button"
-                          accessibilityLabel="View full size image"
-                        >
-                          <View
-                            style={[
-                              styles.imagePreviewClip,
-                              {
-                                height: uploadPreviewBoxHeight,
-                                backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)',
-                              },
-                            ]}
-                          >
-                            <Image
-                              source={{ uri: imageUri }}
-                              style={styles.imagePreviewInner}
-                              contentFit="contain"
-                              onLoad={(ev) => {
-                                const { width, height } = ev.source;
-                                if (width > 0 && height > 0) setUploadPreviewAspect(width / height);
-                              }}
-                            />
-                          </View>
-                        </TouchableOpacity>
-                      </View>
-                      <TouchableOpacity
-                        style={[styles.imageRemoveBtn, { backgroundColor: colors.error }]}
-                        onPress={() => setImageUri(null)}
-                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                        accessibilityRole="button"
-                        accessibilityLabel="Remove photo"
-                      >
-                        <Text style={{ color: colors.white, fontSize: 13, fontWeight: '700', lineHeight: 15 }}>×</Text>
-                      </TouchableOpacity>
-                      <View style={[styles.imagePremiumBadge, { backgroundColor: colors.warning }]}>
-                        <Text style={[styles.imagePremiumBadgeText, { color: colors.white }]}>AI Vision</Text>
-                      </View>
-                    </View>
-                  ) : null}
-
-                  {hasMedia ? (
-                    <Text style={[styles.captionFieldLabel, { color: colors.textSecondary }]}>
-                      Caption <Text style={{ color: colors.error }}>*</Text>
-                    </Text>
-                  ) : null}
-
-                  <TextInput
-                    style={[styles.whiteboardInput, { color: colors.text, maxWidth: '100%' }]}
-                    value={question}
-                    onChangeText={setQuestion}
-                    placeholder={
-                      preparedVideo
-                        ? 'Write a caption for your video… (required)'
-                        : imageUri
-                          ? 'Write a caption for this photo… (required)'
-                          : 'Write your question… (min. 3 characters)'
-                    }
-                    placeholderTextColor={colors.textTertiary}
-                    multiline
-                    maxLength={500}
-                    autoFocus={!imageUri && !preparedVideo}
-                    underlineColorAndroid="transparent"
-                    scrollEnabled
-                  />
-                  {captionTooShort ? (
-                    <Text style={[styles.captionRequiredHint, { color: colors.error }]}>
-                      Photo and video posts need a caption of at least 3 characters.
-                    </Text>
-                  ) : null}
-                  <View style={[styles.charTrack, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)' }]}>
-                    <View
-                      style={[
-                        styles.charFill,
-                        {
-                          width: `${charProgress * 100}%`,
-                          backgroundColor: charProgress > 0.92 ? colors.warning : colors.primary,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <View style={styles.whiteboardFooter}>
-                    <Text style={[styles.charCount, { color: colors.textTertiary }]}>{question.length} / 500</Text>
-                    <View style={styles.attachRow}>
-                      <TouchableOpacity
-                        onPress={pickImage}
-                        disabled={!!preparedVideo}
-                        style={[
-                          styles.attachChip,
-                          {
-                            backgroundColor: colors.warning + '18',
-                            borderColor: colors.warning + '60',
-                            opacity: preparedVideo ? 0.4 : 1,
-                          },
-                        ]}
-                        activeOpacity={0.75}
-                        accessibilityRole="button"
-                        accessibilityLabel="Add photo"
-                      >
-                        <Ionicons
-                          name={imageUri ? 'image' : 'image-outline'}
-                          size={20}
-                          color={colors.warning}
-                        />
-                      </TouchableOpacity>
-
-                      <TouchableOpacity
-                        onPress={pickVideo}
-                        disabled={!!imageUri}
-                        style={[
-                          styles.attachChip,
-                          styles.attachChipVideo,
-                          {
-                            backgroundColor: videoUploadEnabled ? colors.primary + '18' : colors.surfaceElevated,
-                            borderColor: videoUploadEnabled ? colors.primary + '70' : colors.border,
-                            opacity: imageUri ? 0.4 : 1,
-                          },
-                        ]}
-                        activeOpacity={0.75}
-                        accessibilityRole="button"
-                        accessibilityLabel={
-                          videoUploadEnabled ? 'Add video' : `Video — ${APP_PREMIUM_NAME} required`
-                        }
-                      >
-                        <Ionicons
-                          name={preparedVideo ? 'videocam' : 'videocam-outline'}
-                          size={20}
-                          color={videoUploadEnabled ? colors.primary : colors.textTertiary}
-                        />
-                        {!videoUploadEnabled ? (
-                          <View style={[styles.premiumLockBadge, { backgroundColor: colors.primary }]}>
-                            <Text style={[styles.premiumLockText, { color: colors.white }]}>Pro</Text>
-                          </View>
-                        ) : null}
-                      </TouchableOpacity>
-                    </View>
-
-                  </View>
-
-                  {!videoUploadEnabled ? (
-                    <TouchableOpacity
-                      style={[
-                        styles.videoUpsellBanner,
-                        { backgroundColor: colors.primary + '12', borderColor: colors.primary + '35' },
-                      ]}
-                      onPress={() => setPremiumModalOpen(true)}
-                      activeOpacity={0.85}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.videoUpsellTitle, { color: colors.text }]}>
-                          Video with Latest AI — {APP_PREMIUM_NAME} only
-                        </Text>
-                        <Text style={[styles.videoUpsellSub, { color: colors.textSecondary }]}>
-                          Use Normal AI for video on the free daily plan, or upgrade for Latest AI video posts.
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
-                  ) : !preparedVideo ? (
-                    <View
-                      style={[
-                        styles.videoProHint,
-                        { backgroundColor: colors.primary + '10', borderColor: colors.primary + '30' },
-                      ]}
-                    >
-                      <Text style={[styles.videoProHintText, { color: colors.textSecondary }]}>
-                        {usesNormalAiDailyQuota
-                          ? `Tap Video to attach a clip (${normalAiRemaining} of ${normalAiQuota.limit} Normal AI posts left today).`
-                          : `Tap Video to attach a clip (${videosRemaining} of ${dailyVideoLimit} left today).`}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              </View>
-            </View>
-
-            <View style={styles.screenPad}>
-              <View
-                style={[
-                  styles.surprisedRow,
-                  {
-                    backgroundColor: colors.surfaceElevated,
-                    borderColor: colors.borderLight,
-                  },
-                ]}
-              >
-                <View style={styles.surprisedRowText}>
-                  <View style={styles.surprisedTitleRow}>
-                    <Text style={[styles.surprisedTitle, { color: colors.text }]}>Surprised!</Text>
-                  </View>
-                  <Text style={[styles.surprisedHint, { color: colors.textSecondary }]}>
-                    Hide AI answers until you publish — then see them on your post.
-                  </Text>
-                </View>
-                <Switch
-                  value={surprisedMode}
-                  onValueChange={setSurprisedMode}
-                  trackColor={{ false: colors.border, true: colors.primary + '99' }}
-                  thumbColor={surprisedMode ? colors.white : colors.surface}
-                  ios_backgroundColor={colors.border}
-                  accessibilityLabel="Surprised mode: hide answers until publish"
-                />
-              </View>
-
-              {/* AI model selector — 2×2 grid; tap to toggle; at least one must stay selected. */}
-              <View
-                style={[
-                  styles.modelGridCard,
-                  {
-                    backgroundColor: colors.surfaceElevated,
-                    borderColor: colors.borderLight,
-                    shadowColor: colors.black,
-                  },
-                ]}
-              >
-                <View style={styles.modelGridHeader}>
-                  <View style={styles.modelGridHeaderText}>
-                    <Text style={[styles.modelsSectionLabel, { color: colors.text, marginBottom: 2, marginLeft: 0 }]}>
-                      Ask which models
-                    </Text>
-                    <Text style={[styles.modelGridSubtitle, { color: colors.textSecondary }]}>
-                      {selectedModels.size} of {AI_MODEL_ORDER.length} selected
-                    </Text>
-                  </View>
+          <View style={styles.stepTabsWrap}>
+            <View style={styles.stepTabsRow}>
+              {COMPOSE_STEPS.map((step, idx) => {
+                const active = composeStep === idx;
+                return (
                   <TouchableOpacity
-                    onPress={() => setWebSearchEnabled((v) => !v)}
-                    disabled={submitting}
-                    style={[
-                      styles.webSearchToggle,
-                      {
-                        backgroundColor: webSearchEnabled ? colors.primary + '18' : colors.surface,
-                        borderColor: webSearchEnabled ? colors.primary + '55' : colors.borderLight,
-                      },
-                    ]}
-                    accessibilityRole="switch"
-                    accessibilityState={{ checked: webSearchEnabled }}
-                    accessibilityLabel="Web search"
-                    accessibilityHint="Search the web before the AI answers"
+                    key={step.key}
+                    style={styles.stepTabBtn}
+                    onPress={() => goToComposeStep(idx)}
+                    activeOpacity={0.75}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
                   >
                     <Text
                       style={[
-                        styles.webSearchToggleText,
-                        { color: webSearchEnabled ? colors.primary : colors.textSecondary },
+                        styles.stepTabLabel,
+                        {
+                          color: active ? colors.text : colors.textTertiary,
+                          fontWeight: active ? '700' : '500',
+                        },
                       ]}
                     >
-                      Web
+                      {idx + 1}. {step.label}
                     </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            <View style={[styles.stepTrack, { backgroundColor: dividerColor }]}>
+              <Animated.View
+                style={[
+                  styles.stepTrackIndicator,
+                  {
+                    width: indicatorWidth,
+                    backgroundColor: colors.primary,
+                    transform: [{ translateX: indicatorTranslateX }],
+                  },
+                ]}
+              />
+            </View>
+          </View>
+        ) : null}
+      </View>
+
+      {!questionId ? (
+        <>
+          {/* ── Full-Screen Cardless Swipe Pages ── */}
+          <Animated.ScrollView
+            ref={composePagerRef}
+            horizontal
+            pagingEnabled
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            decelerationRate="fast"
+            scrollEventThrottle={16}
+            onMomentumScrollEnd={handleComposeMomentumEnd}
+            onScroll={Animated.event(
+              [{ nativeEvent: { contentOffset: { x: composeScrollX } } }],
+              { useNativeDriver: false },
+            )}
+            style={styles.pager}
+          >
+            {/* ─────────── STEP 1: FULL-SCREEN WRITE CANVAS ─────────── */}
+            <ScrollView
+              style={{ width: windowWidth }}
+              contentContainerStyle={styles.fullPageContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Inline Author Header */}
+              <View style={styles.authorInlineRow}>
+                {user?.avatar_url ? (
+                  <Image
+                    source={{ uri: user.avatar_url }}
+                    style={styles.authorAvatar}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
+                  />
+                ) : (
+                  <View style={[styles.authorAvatarFallback, { backgroundColor: colors.primary }]}>
+                    <Text style={styles.authorAvatarInitial}>
+                      {(user?.display_name ?? 'U')[0].toUpperCase()}
+                    </Text>
+                  </View>
+                )}
+                <Text style={[styles.authorName, { color: colors.text }]} numberOfLines={1}>
+                  {user?.display_name ?? 'You'}
+                </Text>
+                {isPremium ? <PremiumBlueMark size={16} /> : null}
+              </View>
+
+              {/* Borderless Open Canvas Input */}
+              <TextInput
+                ref={questionInputRef}
+                style={[styles.openCanvasInput, { color: colors.text }]}
+                value={question}
+                onChangeText={setQuestion}
+                placeholder={
+                  preparedVideo
+                    ? 'Ask or write a caption for your video…'
+                    : imageUri
+                      ? 'Ask or write a caption for your photo…'
+                      : 'Ask anything…'
+                }
+                placeholderTextColor={colors.textTertiary}
+                multiline
+                maxLength={500}
+                autoFocus={!imageUri && !preparedVideo}
+                underlineColorAndroid="transparent"
+              />
+
+              {captionTooShort ? (
+                <Text style={[styles.validationHint, { color: colors.error }]}>
+                  Write at least 3 characters to continue.
+                </Text>
+              ) : null}
+
+              {/* Open Media Preview */}
+              {preparedVideo ? (
+                <View style={styles.openMediaWrap}>
+                  <CreateVideoPreview
+                    video={preparedVideo}
+                    videosUsedToday={videosUsedToday}
+                    dailyVideoLimit={dailyVideoLimit}
+                    quotaLoading={videoQuotaLoading}
+                    weeklyQuota={usesNormalAiDailyQuota ? normalAiQuota : null}
+                    weeklyQuotaLoading={normalAiQuotaLoading}
+                    onRemove={clearVideo}
+                  />
+                </View>
+              ) : null}
+
+              {imageUri ? (
+                <View style={styles.openImageWrap}>
+                  <View
+                    style={{ width: '100%' }}
+                    onLayout={(e) => {
+                      const w = e.nativeEvent.layout.width;
+                      if (w > 0 && Math.abs(w - uploadPreviewBoxW) > 0.5) {
+                        setUploadPreviewBoxW(w);
+                      }
+                    }}
+                  >
+                    <TouchableOpacity
+                      onPress={() => setUploadImageViewerVisible(true)}
+                      activeOpacity={0.92}
+                      accessibilityRole="button"
+                      accessibilityLabel="View full size image"
+                    >
+                      <View
+                        style={[
+                          styles.openImageClip,
+                          {
+                            height: uploadPreviewBoxHeight,
+                            backgroundColor: softFill,
+                          },
+                        ]}
+                      >
+                        <Image
+                          source={{ uri: imageUri }}
+                          style={styles.openImageInner}
+                          contentFit="contain"
+                          onLoad={(ev) => {
+                            const { width, height } = ev.source;
+                            if (width > 0 && height > 0) setUploadPreviewAspect(width / height);
+                          }}
+                        />
+                      </View>
+                    </TouchableOpacity>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.openImageRemoveBtn}
+                    onPress={() => setImageUri(null)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove photo"
+                  >
+                    <Ionicons name="close" size={16} color="#FFFFFF" />
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
+              {/* Minimal Attachment Strip */}
+              <View style={[styles.inlineAttachmentBar, { borderTopColor: dividerColor }]}>
+                <View style={styles.attachActionsLeft}>
+                  <TouchableOpacity
+                    onPress={pickImage}
+                    disabled={!!preparedVideo}
+                    style={[
+                      styles.minimalMediaBtn,
+                      {
+                        backgroundColor: imageUri ? colors.warning + '1E' : softFill,
+                        opacity: preparedVideo ? 0.38 : 1,
+                      },
+                    ]}
+                    activeOpacity={0.75}
+                    accessibilityRole="button"
+                    accessibilityLabel="Attach photo"
+                  >
+                    <Ionicons
+                      name={imageUri ? 'image' : 'image-outline'}
+                      size={18}
+                      color={colors.warning}
+                    />
+                    <Text style={[styles.minimalMediaBtnText, { color: colors.text }]}>Photo</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={pickVideo}
+                    disabled={!!imageUri}
+                    style={[
+                      styles.minimalMediaBtn,
+                      {
+                        backgroundColor: preparedVideo ? colors.primary + '1E' : softFill,
+                        opacity: imageUri ? 0.38 : 1,
+                      },
+                    ]}
+                    activeOpacity={0.75}
+                    accessibilityRole="button"
+                    accessibilityLabel="Attach video"
+                  >
+                    <Ionicons
+                      name={preparedVideo ? 'videocam' : 'videocam-outline'}
+                      size={18}
+                      color={videoUploadEnabled ? colors.primary : colors.textTertiary}
+                    />
+                    <Text style={[styles.minimalMediaBtnText, { color: colors.text }]}>Video</Text>
+                    {!videoUploadEnabled ? (
+                      <Text style={[styles.proInlineText, { color: colors.primary }]}>PRO</Text>
+                    ) : null}
                   </TouchableOpacity>
                 </View>
 
+                <Text style={[styles.charCountText, { color: colors.textTertiary }]}>
+                  {question.length}/500
+                </Text>
+              </View>
+            </ScrollView>
+
+            {/* ─────────── STEP 2: FULL-SCREEN MODELS ─────────── */}
+            <ScrollView
+              style={{ width: windowWidth }}
+              contentContainerStyle={styles.fullPageContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.pageHeadingRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.pageTitle, { color: colors.text }]}>Choose AI</Text>
+                  <Text style={[styles.pageSubtitle, { color: colors.textSecondary }]}>
+                    {selectedModels.size} of {AI_MODEL_ORDER.length} models active
+                  </Text>
+                </View>
+
+                <TouchableOpacity
+                  onPress={() => setWebSearchEnabled((v) => !v)}
+                  disabled={submitting}
+                  style={[
+                    styles.webPill,
+                    {
+                      backgroundColor: webSearchEnabled ? colors.primary + '1C' : softFill,
+                    },
+                  ]}
+                  activeOpacity={0.78}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: webSearchEnabled }}
+                >
+                  <Ionicons
+                    name="globe-outline"
+                    size={16}
+                    color={webSearchEnabled ? colors.primary : colors.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.webPillText,
+                      { color: webSearchEnabled ? colors.primary : colors.textSecondary },
+                    ]}
+                  >
+                    Web search
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={{ marginBottom: Spacing.md }}>
                 <AiModelTierSelector
                   tier={modelTier}
                   onTierChange={setModelTier}
@@ -740,290 +995,482 @@ export function CreateQuestionScreen() {
                   onUpgradePress={() => setPremiumModalOpen(true)}
                   hideIcons
                 />
-
-                <View style={styles.modelGrid}>
-                  {modelGridRows.map((row, rowIndex) => (
-                    <View key={rowIndex} style={styles.modelGridRow}>
-                      {row.map((m) => {
-                        const cfg = AI_MODELS[m];
-                        const isSelected = selectedModels.has(m);
-                        const accent = getModelAccent(m, colors);
-                        const accentBg = getModelAccentBg(m, colors);
-                        const isLocked = isSelected && selectedModels.size === 1;
-
-                        return (
-                          <TouchableOpacity
-                            key={m}
-                            onPress={() => toggleModel(m)}
-                            activeOpacity={0.82}
-                            accessibilityRole="checkbox"
-                            accessibilityState={{ checked: isSelected, disabled: isLocked }}
-                            accessibilityLabel={`${MODEL_BRAND[m]} ${cfg.displayName} ${isSelected ? 'selected' : 'not selected'}`}
-                            style={[
-                              styles.modelGridTile,
-                              {
-                                backgroundColor: isSelected ? accentBg : colors.surface,
-                                borderColor: isSelected ? accent : colors.borderLight,
-                                borderWidth: isSelected ? 2 : StyleSheet.hairlineWidth,
-                                opacity: isSelected ? 1 : 0.85,
-                              },
-                            ]}
-                          >
-                            <Text style={[styles.modelGridBrand, { color: isSelected ? accent : colors.text }]} numberOfLines={1}>
-                              {MODEL_BRAND[m]}
-                            </Text>
-                            <Text style={[styles.modelGridName, { color: colors.textSecondary }]} numberOfLines={2}>
-                              {getModelTierDisplayName(m, modelTier)}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                  ))}
-                </View>
               </View>
-              {selectedModels.size === 0 ? (
-                <Text style={[styles.selectorHint, { color: colors.error }]}>Select at least one model.</Text>
-              ) : null}
 
-              {/* Custom AI instruction (system prompt) */}
-              <Text style={[styles.modelsSectionLabel, { color: colors.textTertiary, marginTop: Spacing.lg }]}>
-                Tell AI how to answer (optional)
-              </Text>
-              <View
-                style={[
-                  styles.instructionWrap,
-                  {
-                    backgroundColor: colors.surface,
-                    borderColor: colors.borderLight,
-                  },
-                ]}
-              >
-                <TextInput
-                  style={[styles.instructionInput, { color: colors.text }]}
-                  value={aiInstruction}
-                  onChangeText={(t) => setAiInstruction(t.slice(0, 300))}
-                  placeholder="e.g. Answer like a senior engineer, focus on trade-offs, keep it under 5 bullet points…"
-                  placeholderTextColor={colors.textTertiary}
-                  multiline
-                  maxLength={300}
-                  returnKeyType="done"
-                />
-                {aiInstruction.length > 0 ? (
-                  <TouchableOpacity
-                    onPress={() => setAiInstruction('')}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityLabel="Clear instruction"
-                  >
-                    <Text style={{ color: colors.textTertiary, fontSize: 16, fontWeight: '600', paddingHorizontal: 4 }}>×</Text>
-                  </TouchableOpacity>
-                ) : null}
+              {/* Clean Flat Full-Width Model Rows (No Cards) */}
+              <View style={[styles.flatListWrap, { borderTopColor: dividerColor }]}>
+                {AI_MODEL_ORDER.map((m) => {
+                  const cfg = AI_MODELS[m];
+                  const isSelected = selectedModels.has(m);
+                  const accent = getModelAccent(m, colors);
+                  const isLocked = isSelected && selectedModels.size === 1;
+
+                  return (
+                    <TouchableOpacity
+                      key={m}
+                      onPress={() => toggleModel(m)}
+                      activeOpacity={0.75}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: isSelected, disabled: isLocked }}
+                      accessibilityLabel={`${MODEL_BRAND[m]} ${cfg.displayName}`}
+                      style={[styles.flatModelRow, { borderBottomColor: dividerColor }]}
+                    >
+                      <AiModelLogo model={m} size={36} isDark={isDark} />
+                      <View style={styles.flatModelMeta}>
+                        <Text
+                          style={[
+                            styles.flatModelBrand,
+                            { color: isSelected ? colors.text : colors.textSecondary },
+                          ]}
+                        >
+                          {MODEL_BRAND[m]}
+                        </Text>
+                        <Text style={[styles.flatModelTier, { color: colors.textTertiary }]}>
+                          {getModelTierDisplayName(m, modelTier)}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.flatCheckCircle,
+                          {
+                            backgroundColor: isSelected ? accent : 'transparent',
+                            borderColor: isSelected ? accent : colors.border,
+                          },
+                        ]}
+                      >
+                        {isSelected ? <Ionicons name="checkmark" size={14} color="#FFFFFF" /> : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
-              <Text style={[styles.instructionHint, { color: colors.textTertiary }]}>
-                If filled, the selected AIs will focus their answer on what you describe here. {aiInstruction.length}/300
-              </Text>
 
-              {!requiresRewardedAdsForUpload(isPremium, hasMedia) ? null : (
-                <Text style={[styles.rewardedAdsHint, { color: colors.textSecondary }]}>
-                  {rewardedAdsGateCopy(selectedModelList.length)}
-                </Text>
-              )}
-
-              <TouchableOpacity
-                style={[
-                  styles.primaryCta,
-                  {
-                    backgroundColor: colors.primary,
-                    shadowColor: colors.primary,
-                    opacity: canSubmit ? 1 : 0.45,
-                    marginTop: Spacing.lg,
-                  },
-                ]}
-                onPress={handleSubmit}
-                disabled={!canSubmit}
-                activeOpacity={0.92}
-              >
-                {uploadingImage ? (
-                  <>
-                    <ActivityIndicator color={colors.white} style={{ marginRight: Spacing.sm }} />
-                    <Text style={[styles.primaryCtaText, { color: colors.white }]}>
-                      {preparedVideo ? 'Uploading video…' : 'Uploading image…'}
-                    </Text>
-                  </>
-                ) : submitting ? (
-                  <ActivityIndicator color={colors.white} />
-                ) : (
-                  <Text style={[styles.primaryCtaText, { color: colors.white }]}>
-                    {selectedModels.size === AI_MODEL_ORDER.length
-                      ? 'Ask all 4 models'
-                      : `Ask ${selectedModels.size} model${selectedModels.size > 1 ? 's' : ''}`}
+              {!videoUploadEnabled ? (
+                <TouchableOpacity
+                  style={styles.inlineProHint}
+                  onPress={() => setPremiumModalOpen(true)}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="sparkles-outline" size={15} color={colors.primary} />
+                  <Text style={[styles.inlineProHintText, { color: colors.textSecondary }]}>
+                    Use Normal AI for free video posts, or upgrade to {APP_PREMIUM_NAME} for Latest AI video.
                   </Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </>
-        ) : (
-          <>
-            <View style={[styles.screenPad, { paddingTop: Spacing.md }]}>
-              {submittedMedia ? (
-                <CreateQuestionMediaRecap
-                  media={submittedMedia}
-                  caption={question.trim()}
-                  authorName={user?.display_name ?? 'You'}
-                  authorAvatarUrl={user?.avatar_url}
-                  isPremium={isPremium}
-                />
-              ) : question.trim() ? (
-                <View
-                  style={[
-                    styles.textOnlyRecapCard,
-                    {
-                      backgroundColor: colors.surface,
-                      borderColor: colors.borderLight,
-                      shadowColor: colors.black,
-                    },
-                  ]}
-                >
-                  <View style={[styles.textOnlyRecapAccent, { backgroundColor: colors.primary }]} />
-                  <View style={styles.textOnlyRecapInner}>
-                    <View style={styles.textOnlyRecapHeader}>
-                      <Text style={[styles.textOnlyRecapTitle, { color: colors.text }]}>Your question</Text>
-                    </View>
-                    <Text style={[styles.recapBody, { color: colors.text }]}>{question.trim()}</Text>
-                  </View>
-                </View>
+                </TouchableOpacity>
               ) : null}
+            </ScrollView>
 
-              <View style={styles.responsesHeader}>
-                <Text style={[styles.responsesTitle, { color: colors.text }]}>
-                  {surprisedMode ? 'Surprised!' : 'AI answers'}
-                </Text>
-                <Text style={[styles.responsesSub, { color: colors.textSecondary }]}>
-                  {surprisedMode
-                    ? allDone
-                      ? 'Answers are ready — publish to reveal them on your feed.'
-                      : 'Hang tight… answers stay hidden until you publish.'
-                    : allDone
-                      ? 'Tap a card to expand'
-                      : 'Streaming in from each model…'}
-                </Text>
+            {/* ─────────── STEP 3: FULL-SCREEN OPTIONS ─────────── */}
+            <ScrollView
+              style={{ width: windowWidth }}
+              contentContainerStyle={styles.fullPageContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={[styles.pageTitle, { color: colors.text }]}>Preferences</Text>
+              <Text style={[styles.pageSubtitle, { color: colors.textSecondary, marginBottom: Spacing.lg }]}>
+                Tune how AI answers and who can view your post
+              </Text>
+
+              {/* Open AI Focus Input */}
+              <View style={[styles.flatSection, { borderBottomColor: dividerColor }]}>
+                <View style={styles.flatSectionHeader}>
+                  <Text style={[styles.flatSectionTitle, { color: colors.text }]}>
+                    Focus instruction
+                  </Text>
+                  <Text style={[styles.charCountText, { color: colors.textTertiary }]}>
+                    {aiInstruction.length}/300
+                  </Text>
+                </View>
+                <View style={styles.openInstructionRow}>
+                  <TextInput
+                    style={[styles.openInstructionInput, { color: colors.text }]}
+                    value={aiInstruction}
+                    onChangeText={(t) => setAiInstruction(t.slice(0, 300))}
+                    placeholder="Optional — e.g. Keep it concise in 3 bullet points…"
+                    placeholderTextColor={colors.textTertiary}
+                    multiline
+                    maxLength={300}
+                  />
+                  {aiInstruction.length > 0 ? (
+                    <TouchableOpacity
+                      onPress={() => setAiInstruction('')}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityLabel="Clear instruction"
+                    >
+                      <Ionicons name="close-circle" size={18} color={colors.textTertiary} />
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
               </View>
 
-              {surprisedMode ? (
-                <View
-                  style={[
-                    styles.surprisedPlaceholder,
-                    { backgroundColor: colors.surface, borderColor: colors.borderLight },
-                  ]}
-                >
-                  {!allDone ? (
-                    <>
-                      <ActivityIndicator size="large" color={colors.primary} style={{ marginBottom: Spacing.md }} />
-                      <Text style={[styles.surprisedPlaceholderTitle, { color: colors.text }]}>Getting your answers</Text>
-                      <Text style={[styles.surprisedPlaceholderBody, { color: colors.textSecondary }]}>
-                        You won’t see them here — publish to your feed to open the surprise.
-                      </Text>
-                    </>
-                  ) : (
-                    <>
-                      <Text style={[styles.surprisedPlaceholderTitle, { color: colors.text }]}>All set</Text>
-                      <Text style={[styles.surprisedPlaceholderBody, { color: colors.textSecondary }]}>
-                        Tap Publish to feed — your four AI answers will show on the post.
-                      </Text>
-                    </>
-                  )}
+              {/* Flat Surprised! Row */}
+              <View style={[styles.flatToggleRow, { borderBottomColor: dividerColor }]}>
+                <View style={{ flex: 1, paddingRight: Spacing.md }}>
+                  <Text style={[styles.flatSectionTitle, { color: colors.text }]}>
+                    Surprised! mode
+                  </Text>
+                  <Text style={[styles.flatSectionSub, { color: colors.textSecondary }]}>
+                    Keep AI answers hidden until you publish
+                  </Text>
                 </View>
-              ) : (
-                selectedModelList.map((modelName) => (
-                  <AnswerCard
-                    key={modelName}
-                    answer={answers[modelName]}
-                    loading={loadingModels.includes(modelName)}
-                    modelName={modelName}
-                    collapsed
-                  />
-                ))
-              )}
+                <Switch
+                  value={surprisedMode}
+                  onValueChange={setSurprisedMode}
+                  trackColor={{ false: colors.border, true: colors.primary + '99' }}
+                  thumbColor={surprisedMode ? colors.white : colors.surface}
+                  ios_backgroundColor={colors.border}
+                />
+              </View>
 
-              {allDone ? (
-                <View style={styles.resultsActions}>
-                  <Text style={[styles.audienceSectionTitle, { color: colors.text }]}>Who can see this post?</Text>
-                  {(
-                    [
-                      {
-                        v: 'public' as const,
-                        title: 'Public',
-                        sub: 'Everyone in Explore; appears on your profile.',
-                        icon: 'globe-outline' as const,
-                      },
-                      {
-                        v: 'followers' as const,
-                        title: SocialLabels.hooked,
-                        sub: 'Only accounts that hooked you (and you).',
-                        icon: 'people-outline' as const,
-                      },
-                      {
-                        v: 'private' as const,
-                        title: 'Private',
-                        sub: 'Only you — for notes or personal use.',
-                        icon: 'lock-closed-outline' as const,
-                      },
-                    ] as const
-                  ).map((opt) => {
+              {/* Flat Audience Selector */}
+              <View style={styles.flatSectionNoBorder}>
+                <Text style={[styles.flatSectionTitle, { color: colors.text, marginBottom: Spacing.sm }]}>
+                  Visibility
+                </Text>
+                <View style={styles.visibilitySegmentRow}>
+                  {VISIBILITY_OPTIONS.map((opt) => {
                     const active = postVisibility === opt.v;
                     return (
                       <TouchableOpacity
                         key={opt.v}
                         onPress={() => setPostVisibility(opt.v)}
                         style={[
-                          styles.audienceOption,
+                          styles.visibilitySegmentBtn,
                           {
-                            borderColor: active ? colors.primary : colors.border,
-                            backgroundColor: active ? colors.primary + '14' : colors.surface,
+                            backgroundColor: active ? colors.primary : softFill,
                           },
                         ]}
-                        activeOpacity={0.88}
+                        activeOpacity={0.82}
                         accessibilityRole="button"
                         accessibilityState={{ selected: active }}
-                        accessibilityLabel={`${opt.title}. ${opt.sub}`}
                       >
-                        <View style={styles.audienceOptionText}>
-                          <Text style={[styles.audienceOptionTitle, { color: active ? colors.primary : colors.text }]}>{opt.title}</Text>
-                          <Text style={[styles.audienceOptionSub, { color: colors.textSecondary }]} numberOfLines={2}>
-                            {opt.sub}
-                          </Text>
-                        </View>
+                        <Ionicons
+                          name={opt.icon}
+                          size={15}
+                          color={active ? '#FFFFFF' : colors.textSecondary}
+                        />
+                        <Text
+                          style={[
+                            styles.visibilitySegmentLabel,
+                            { color: active ? '#FFFFFF' : colors.text },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {opt.title}
+                        </Text>
                       </TouchableOpacity>
                     );
                   })}
-                  <TouchableOpacity
-                    style={[
-                      styles.publishBtn,
-                      { backgroundColor: colors.success, shadowColor: colors.success },
-                    ]}
-                    onPress={handlePublish}
-                    disabled={publishing}
-                    activeOpacity={0.92}
-                  >
-                    {publishing ? (
-                      <ActivityIndicator color={colors.white} />
-                    ) : (
-                      <Text style={[styles.publishBtnText, { color: colors.white }]}>Publish</Text>
-                    )}
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.discardBtn, { borderColor: colors.border, backgroundColor: colors.surface }]}
-                    onPress={handleDiscard}
-                    activeOpacity={0.85}
-                  >
-                    <Text style={[styles.discardBtnText, { color: colors.error }]}>Discard</Text>
-                  </TouchableOpacity>
                 </View>
+                <Text style={[styles.flatSectionSub, { color: colors.textTertiary, marginTop: Spacing.xs + 2 }]}>
+                  {selectedVisibilityObj.sub}
+                </Text>
+              </View>
+
+              {requiresRewardedAdsForUpload(isPremium, hasMedia) ? (
+                <Text style={[styles.rewardedAdsNote, { color: colors.textSecondary }]}>
+                  {rewardedAdsGateCopy(selectedModelList.length)}
+                </Text>
               ) : null}
+            </ScrollView>
+          </Animated.ScrollView>
+
+          {/* ── Minimal Full-Screen Bottom Bar ── */}
+          <View
+            style={[
+              styles.bottomBar,
+              {
+                backgroundColor: colors.background,
+                borderTopColor: dividerColor,
+                paddingBottom: Math.max(insets.bottom, Spacing.md),
+              },
+            ]}
+          >
+            {composeStep > 0 ? (
+              <TouchableOpacity
+                style={[styles.circleBackBtn, { backgroundColor: softFill }]}
+                onPress={() => goToComposeStep(composeStep - 1)}
+                activeOpacity={0.78}
+                accessibilityRole="button"
+                accessibilityLabel="Previous step"
+              >
+                <Ionicons name="arrow-back" size={20} color={colors.text} />
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity
+              style={[
+                styles.primaryActionBtn,
+                {
+                  backgroundColor: colors.primary,
+                  opacity:
+                    composeStep < COMPOSE_STEPS.length - 1
+                      ? hasCaption
+                        ? 1
+                        : 0.55
+                      : canSubmit || !hasCaption
+                        ? 1
+                        : 0.45,
+                },
+              ]}
+              onPress={handleNextOrSubmit}
+              disabled={
+                composeStep === COMPOSE_STEPS.length - 1 &&
+                hasCaption &&
+                (!canSubmit || submitting || uploadingImage)
+              }
+              activeOpacity={0.88}
+              accessibilityRole="button"
+            >
+              {composeStep < COMPOSE_STEPS.length - 1 ? (
+                <>
+                  <Text style={styles.primaryActionBtnText}>Continue</Text>
+                  <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
+                </>
+              ) : uploadingImage ? (
+                <>
+                  <ActivityIndicator color="#FFFFFF" size="small" />
+                  <Text style={styles.primaryActionBtnText}>
+                    {preparedVideo ? 'Uploading video…' : 'Uploading photo…'}
+                  </Text>
+                </>
+              ) : submitting ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : !hasCaption ? (
+                <Text style={styles.primaryActionBtnText}>Write your question first</Text>
+              ) : (
+                <>
+                  <Ionicons name="sparkles" size={16} color="#FFFFFF" />
+                  <Text style={styles.primaryActionBtnText}>
+                    {selectedModels.size === AI_MODEL_ORDER.length
+                      ? 'Ask all 4 models'
+                      : `Ask ${selectedModels.size} model${selectedModels.size > 1 ? 's' : ''}`}
+                  </Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </View>
+        </>
+      ) : (
+        /* ─────────── PHASE 2: FULL-SCREEN CARDLESS AI ANSWERS ─────────── */
+        <>
+          {surprisedMode ? (
+            <View style={styles.surpriseFullCenter}>
+              {!allDone ? (
+                <>
+                  <ActivityIndicator size="large" color={colors.primary} />
+                  <Text style={[styles.surpriseFullTitle, { color: colors.text }]}>
+                    Preparing your surprise…
+                  </Text>
+                  <Text style={[styles.surpriseFullSub, { color: colors.textSecondary }]}>
+                    Answers stay hidden until you publish.
+                  </Text>
+                </>
+              ) : (
+                <>
+                  <Ionicons name="sparkles" size={38} color={colors.primary} />
+                  <Text style={[styles.surpriseFullTitle, { color: colors.text }]}>
+                    Answers are ready
+                  </Text>
+                  <Text style={[styles.surpriseFullSub, { color: colors.textSecondary }]}>
+                    Publish below to reveal all AI responses on your feed.
+                  </Text>
+                </>
+              )}
             </View>
-          </>
-        )}
-      </ScrollView>
+          ) : (
+            <View style={{ flex: 1 }}>
+              {/* Minimal Open Question Header */}
+              <View style={[styles.openRecapHeader, { borderBottomColor: dividerColor }]}>
+                {submittedMedia ? (
+                  <CreateQuestionMediaRecap
+                    media={submittedMedia}
+                    caption={question.trim()}
+                    authorName={user?.display_name ?? 'You'}
+                    authorAvatarUrl={user?.avatar_url}
+                    isPremium={isPremium}
+                  />
+                ) : (
+                  <Text
+                    style={[styles.openRecapText, { color: colors.text }]}
+                    numberOfLines={2}
+                  >
+                    {question.trim()}
+                  </Text>
+                )}
+              </View>
+
+              {/* Minimal Underline Model Tabs */}
+              <View style={[styles.answerModelTabsBar, { borderBottomColor: dividerColor }]}>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.answerModelTabsContent}
+                >
+                  {selectedModelList.map((m, idx) => {
+                    const active = activeAnswerIndex === idx;
+                    const isLoading = loadingModels.includes(m);
+                    const accent = getModelAccent(m, colors);
+                    return (
+                      <TouchableOpacity
+                        key={m}
+                        onPress={() => goToAnswerSlide(idx)}
+                        style={[
+                          styles.answerUnderlineTab,
+                          { borderBottomColor: active ? accent : 'transparent' },
+                        ]}
+                        activeOpacity={0.75}
+                      >
+                        <AiModelLogo model={m} size={18} isDark={isDark} />
+                        <Text
+                          style={[
+                            styles.answerUnderlineTabText,
+                            {
+                              color: active ? colors.text : colors.textTertiary,
+                              fontWeight: active ? '700' : '500',
+                            },
+                          ]}
+                        >
+                          {MODEL_BRAND[m]}
+                        </Text>
+                        {isLoading ? (
+                          <ActivityIndicator
+                            size="small"
+                            color={accent}
+                            style={{ transform: [{ scale: 0.68 }] }}
+                          />
+                        ) : answers[m] ? (
+                          <Ionicons name="checkmark" size={13} color={accent} />
+                        ) : null}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+
+              {/* Full-Screen Cardless Swipeable AI Answers */}
+              <ScrollView
+                ref={answersPagerRef}
+                horizontal
+                pagingEnabled
+                showsHorizontalScrollIndicator={false}
+                decelerationRate="fast"
+                onMomentumScrollEnd={handleAnswersMomentumEnd}
+                style={{ flex: 1 }}
+              >
+                {selectedModelList.map((modelName) => {
+                  const ans = answers[modelName];
+                  const isLoading = loadingModels.includes(modelName);
+                  const display = resolveAiAnswerDisplay(ans?.answer_text ?? '');
+                  const body = display.content
+                    ? prepareAiResponseText(ans?.answer_text ?? '')
+                    : '';
+
+                  return (
+                    <ScrollView
+                      key={modelName}
+                      style={{ width: windowWidth }}
+                      contentContainerStyle={styles.openAnswerPage}
+                      showsVerticalScrollIndicator={false}
+                    >
+                      {isLoading ? (
+                        <View style={{ paddingTop: Spacing.sm }}>
+                          <AnswerCardSkeleton />
+                        </View>
+                      ) : ans ? (
+                        display.isServiceError ? (
+                          <Text style={{ fontSize: FontSize.md, color: colors.error }}>
+                            {display.serviceErrorMessage}
+                          </Text>
+                        ) : (
+                          <ExpandableAiResponseText
+                            text={body}
+                            resetKey={ans.id}
+                            defaultExpanded
+                          />
+                        )
+                      ) : null}
+                    </ScrollView>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          )}
+
+          {/* Minimal Full-Screen Publish Footer */}
+          {allDone ? (
+            <View
+              style={[
+                styles.publishFooter,
+                {
+                  backgroundColor: colors.background,
+                  borderTopColor: dividerColor,
+                  paddingBottom: Math.max(insets.bottom, Spacing.md),
+                },
+              ]}
+            >
+              <View style={styles.visibilitySegmentRow}>
+                {VISIBILITY_OPTIONS.map((opt) => {
+                  const active = postVisibility === opt.v;
+                  return (
+                    <TouchableOpacity
+                      key={opt.v}
+                      onPress={() => setPostVisibility(opt.v)}
+                      style={[
+                        styles.visibilityMiniPill,
+                        {
+                          backgroundColor: active ? colors.primary + '1E' : softFill,
+                        },
+                      ]}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons
+                        name={opt.icon}
+                        size={13}
+                        color={active ? colors.primary : colors.textSecondary}
+                      />
+                      <Text
+                        style={[
+                          styles.visibilityMiniLabel,
+                          { color: active ? colors.primary : colors.textSecondary },
+                        ]}
+                      >
+                        {opt.title}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <TouchableOpacity
+                style={[
+                  styles.primaryActionBtn,
+                  {
+                    backgroundColor: colors.primary,
+                    opacity: publishing ? 0.6 : 1,
+                    flex: 0,
+                  },
+                ]}
+                onPress={handlePublish}
+                disabled={publishing}
+                activeOpacity={0.9}
+              >
+                {publishing ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.primaryActionBtnText}>Publish</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </>
+      )}
+
+      {shouldPreventRemove ? (
+        <GestureDetector gesture={edgeSwipeGesture}>
+          <View style={styles.leftEdgeSwipeZone} collapsable={false} />
+        </GestureDetector>
+      ) : null}
 
       <ImageView
         visible={uploadImageViewerVisible && imageUri != null}
@@ -1058,720 +1505,450 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  scrollContent: {
-    flexGrow: 1,
-  },
-  screenPad: {
-    paddingHorizontal: Spacing.lg,
-  },
-  composeCurvedCard: {
-    marginHorizontal: Spacing.lg,
-    borderRadius: BorderRadius.xl + 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
-    marginBottom: Spacing.lg,
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.08,
-    shadowRadius: 14,
-    elevation: 4,
-  },
-  composeCurvedInner: {
-    padding: Spacing.lg,
-  },
-  composeCurveDivider: {
-    height: StyleSheet.hairlineWidth,
-    alignSelf: 'stretch',
-    marginTop: Spacing.xs,
-    marginBottom: Spacing.md,
-  },
-  profileRowInCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: Spacing.md,
-  },
-  tierPillInCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    gap: Spacing.sm,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
-    borderRadius: BorderRadius.full,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 0,
-  },
-  whiteboardInCard: {
-    paddingTop: 0,
-    paddingHorizontal: 0,
-    paddingBottom: 0,
-    marginBottom: 0,
-  },
-  heroWrap: {
-    height: 24,
-    marginBottom: Spacing.sm,
-    overflow: 'visible',
-  },
-  heroOrb: {
+  leftEdgeSwipeZone: {
     position: 'absolute',
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: 22,
+    zIndex: 50,
   },
-  tierPillText: {
-    fontSize: FontSize.sm,
-    fontWeight: '600',
+  topBar: {
+    paddingHorizontal: Spacing.xl,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  profileAvatarImage: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-  },
-  profileAvatarFallback: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  profileAvatarLetter: {
-    fontSize: FontSize.xl,
-    fontWeight: '800',
-  },
-  profileMeta: {
-    flex: 1,
-    marginLeft: Spacing.md,
-    minWidth: 0,
-  },
-  profileName: {
-    fontSize: FontSize.lg,
-    fontWeight: '800',
-    letterSpacing: -0.2,
-  },
-  profileUsername: {
-    fontSize: FontSize.sm,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  headline: {
-    fontSize: FontSize.title,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    marginBottom: Spacing.sm,
-  },
-  subhead: {
-    fontSize: FontSize.md,
-    lineHeight: 22,
-    marginBottom: Spacing.xl,
-    fontWeight: '500',
-  },
-  whiteboard: {
-    alignSelf: 'center',
-    borderRadius: 0,
-    borderWidth: 0,
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.lg,
-    paddingBottom: Spacing.lg,
-    marginBottom: Spacing.lg,
-    shadowOpacity: 0,
-    shadowRadius: 0,
-    shadowOffset: { width: 0, height: 0 },
-    elevation: 0,
-  },
-  whiteboardReadOnly: {
-    paddingBottom: Spacing.lg,
-  },
-  whiteboardInput: {
-    alignSelf: 'stretch',
-    width: '100%',
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    paddingHorizontal: 0,
-    paddingVertical: 0,
-    margin: 0,
-    fontSize: FontSize.lg,
-    minHeight: 176,
-    textAlignVertical: 'top',
-    lineHeight: 26,
-    fontWeight: '500',
-    flexShrink: 1,
-  },
-  recapBody: {
-    fontSize: FontSize.lg,
-    fontWeight: '600',
-    lineHeight: 26,
-    letterSpacing: -0.15,
-  },
-  captionFieldLabel: {
-    fontSize: FontSize.sm,
-    fontWeight: '700',
-    marginBottom: Spacing.xs,
-    marginTop: Spacing.xs,
-  },
-  captionRequiredHint: {
-    marginTop: Spacing.xs,
-    fontSize: FontSize.xs,
-    fontWeight: '600',
-    lineHeight: 18,
-  },
-  textOnlyRecapCard: {
-    borderRadius: BorderRadius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
-    marginBottom: Spacing.lg,
-    ...Platform.select({
-      ios: {
-        shadowOffset: { width: 0, height: 8 },
-        shadowOpacity: 0.06,
-        shadowRadius: 16,
-      },
-      default: { elevation: 2 },
-    }),
-  },
-  textOnlyRecapAccent: {
-    height: 4,
-    width: '100%',
-  },
-  textOnlyRecapInner: {
-    padding: Spacing.lg,
-  },
-  textOnlyRecapHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm,
-    marginBottom: Spacing.sm,
-  },
-  textOnlyRecapTitle: {
-    fontSize: FontSize.sm,
-    fontWeight: '800',
-    letterSpacing: -0.1,
-  },
-  charTrack: {
-    height: 4,
-    borderRadius: 2,
-    marginTop: Spacing.md,
-    overflow: 'hidden',
-  },
-  charFill: {
-    height: '100%',
-    borderRadius: 2,
-  },
-  whiteboardFooter: {
+  topBarRow: {
+    height: 44,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: Spacing.sm,
   },
-  charCount: {
-    fontSize: FontSize.xs,
-    fontWeight: '600',
-  },
-  imagePickerBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: BorderRadius.md,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  attachRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm,
-  },
-  attachChip: {
-    width: 38,
-    height: 38,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: BorderRadius.md,
-    borderWidth: 1,
-  },
-  attachChipVideo: {
-    position: 'relative',
-  },
-  attachChipLabel: {
-    fontSize: FontSize.sm,
-    fontWeight: '700',
-  },
-  premiumLockBadge: {
-    position: 'absolute',
-    top: -6,
-    right: -6,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: BorderRadius.full,
-  },
-  premiumLockText: {
-    fontSize: 9,
-    fontWeight: '800',
-  },
-  videoPreviewWrap: {
-    position: 'relative',
-    marginBottom: Spacing.md,
-  },
-  videoPreviewFrame: {
-    width: '100%',
-    height: 212,
-    borderRadius: BorderRadius.lg,
-    overflow: 'hidden',
-    borderWidth: 1.5,
-  },
-  videoPreviewScrim: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(0,0,0,0.22)',
-  },
-  videoPreviewPlay: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  videoPreviewPlayInner: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.35,
-    shadowRadius: 8,
-    elevation: 6,
-  },
-  videoProBadge: {
-    position: 'absolute',
-    top: Spacing.sm,
-    left: Spacing.sm,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
-    zIndex: 2,
-  },
-  videoProBadgeText: {
-    fontSize: FontSize.xs,
-    fontWeight: '700',
-  },
-  videoDurationBadge: {
-    position: 'absolute',
-    top: Spacing.sm,
-    right: Spacing.sm,
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
-    zIndex: 2,
-  },
-  videoDurationBadgeText: {
-    color: '#fff',
-    fontSize: FontSize.xs,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  videoMetaRow: {
-    position: 'absolute',
-    bottom: Spacing.sm,
-    left: Spacing.sm,
-    right: Spacing.sm,
-    zIndex: 2,
-    gap: 2,
-  },
-  videoMetaText: {
-    color: 'rgba(255,255,255,0.92)',
-    fontSize: FontSize.xs,
-    fontWeight: '600',
-  },
-  videoUpsellBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.md,
-    marginTop: Spacing.md,
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
-  },
-  videoUpsellTitle: {
-    fontSize: FontSize.md,
-    fontWeight: '700',
-  },
-  videoUpsellSub: {
-    fontSize: FontSize.sm,
-    marginTop: 2,
-  },
-  videoUpsellIconWrap: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  videoProHint: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: Spacing.sm,
-    marginTop: Spacing.md,
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
-  },
-  videoProHintText: {
-    flex: 1,
-    fontSize: FontSize.sm,
-    lineHeight: 20,
-  },
-  imagePreviewWrap: {
-    position: 'relative',
-    marginBottom: Spacing.md,
-    overflow: 'visible',
-  },
-  imagePreviewClip: {
-    width: '100%',
-    borderRadius: BorderRadius.lg,
-    overflow: 'hidden',
-  },
-  imagePreviewInner: {
-    width: '100%',
-    height: '100%',
-  },
-  imageRemoveBtn: {
-    position: 'absolute',
-    top: 8,
-    right: 8,
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  imagePremiumBadge: {
-    position: 'absolute',
-    bottom: 8,
-    left: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: BorderRadius.full,
-  },
-  imagePremiumBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  surprisedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: Spacing.md,
-    gap: Spacing.md,
-  },
-  surprisedRowText: {
-    flex: 1,
-    minWidth: 0,
-  },
-  surprisedTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 4,
-  },
-  surprisedTitle: {
-    fontSize: FontSize.md,
-    fontWeight: '800',
-    letterSpacing: -0.2,
-  },
-  surprisedHint: {
-    fontSize: FontSize.xs,
-    lineHeight: 18,
-    fontWeight: '500',
-  },
-  surprisedPlaceholder: {
-    borderRadius: BorderRadius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingVertical: Spacing.xxl,
-    paddingHorizontal: Spacing.lg,
-    alignItems: 'center',
-    marginBottom: Spacing.sm,
-  },
-  surprisedPlaceholderTitle: {
-    fontSize: FontSize.lg,
-    fontWeight: '700',
-    textAlign: 'center',
-    marginBottom: Spacing.sm,
-  },
-  surprisedPlaceholderBody: {
-    fontSize: FontSize.sm,
-    lineHeight: 22,
-    textAlign: 'center',
-    maxWidth: 300,
-  },
-  primaryCta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: Spacing.lg,
-    borderRadius: BorderRadius.lg,
-    marginBottom: Spacing.xl,
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.28,
-    shadowRadius: 14,
-    elevation: 6,
-  },
-  primaryCtaText: {
-    fontSize: FontSize.lg,
-    fontWeight: '800',
-  },
-  modelsSectionLabel: {
-    fontSize: FontSize.sm,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-  },
-  modelGridCard: {
-    borderRadius: BorderRadius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: Spacing.md,
-    marginBottom: Spacing.xs,
-    ...Platform.select({
-      ios: {
-        shadowOffset: { width: 0, height: 4 },
-        shadowOpacity: 0.06,
-        shadowRadius: 12,
-      },
-      android: {
-        elevation: 2,
-      },
-    }),
-  },
-  modelGridHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm,
-    marginBottom: Spacing.md,
-  },
-  modelGridHeaderIcon: {
+  topIconBtn: {
     width: 36,
     height: 36,
-    borderRadius: BorderRadius.md,
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+  },
+  topIconBtnRight: {
+    width: 36,
+    height: 36,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  topIconPlaceholder: {
+    width: 36,
+    height: 36,
+  },
+  topQuotaText: {
+    fontSize: FontSize.xs,
+    fontWeight: '600',
+    maxWidth: '65%',
+  },
+  topTitleText: {
+    fontSize: FontSize.md,
+    fontWeight: '700',
+  },
+  stepTabsWrap: {
+    marginTop: 2,
+  },
+  stepTabsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  stepTabBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+  },
+  stepTabLabel: {
+    fontSize: FontSize.sm,
+  },
+  stepTrack: {
+    height: 2,
+    width: '100%',
+    position: 'relative',
+  },
+  stepTrackIndicator: {
+    height: 2,
+    borderRadius: 1,
+  },
+  pager: {
+    flex: 1,
+  },
+  fullPageContent: {
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.lg,
+    paddingBottom: Spacing.xxxl,
+  },
+  authorInlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    marginBottom: Spacing.md,
+  },
+  authorAvatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+  },
+  authorAvatarFallback: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  modelGridHeaderText: {
-    flex: 1,
-    minWidth: 0,
+  authorAvatarInitial: {
+    color: '#FFFFFF',
+    fontSize: FontSize.sm,
+    fontWeight: '800',
   },
-  webSearchToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 6,
-    borderRadius: BorderRadius.full,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  webSearchToggleText: {
-    fontSize: FontSize.xs,
+  authorName: {
+    fontSize: FontSize.md,
     fontWeight: '700',
+    flexShrink: 1,
   },
-  modelGridSubtitle: {
+  openCanvasInput: {
+    minHeight: 200,
+    fontSize: 21,
+    fontWeight: '400',
+    textAlignVertical: 'top',
+    paddingVertical: 6,
+    paddingHorizontal: 0,
+    ...(Platform.OS === 'android'
+      ? { lineHeight: 34, includeFontPadding: true }
+      : {}),
+  },
+  validationHint: {
     fontSize: FontSize.xs,
     fontWeight: '600',
+    marginTop: Spacing.xs,
   },
-  modelGrid: {
-    gap: Spacing.sm,
+  openMediaWrap: {
+    marginTop: Spacing.md,
   },
-  modelGridRow: {
-    flexDirection: 'row',
-    gap: Spacing.sm,
-  },
-  modelGridTile: {
-    flex: 1,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.md,
+  openImageWrap: {
+    marginTop: Spacing.md,
+    position: 'relative',
     borderRadius: BorderRadius.lg,
-    minHeight: 96,
+    overflow: 'hidden',
   },
-  modelGridTileTop: {
+  openImageClip: {
+    width: '100%',
+    borderRadius: BorderRadius.lg,
+    overflow: 'hidden',
+  },
+  openImageInner: {
+    width: '100%',
+    height: '100%',
+  },
+  openImageRemoveBtn: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(0,0,0,0.62)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineAttachmentBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: Spacing.sm,
+    paddingTop: Spacing.md,
+    marginTop: Spacing.lg,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  modelGridDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  modelGridCheck: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modelGridCheckEmpty: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 1.5,
-  },
-  modelGridBrand: {
-    fontSize: FontSize.sm,
-    fontWeight: '800',
-    marginBottom: 2,
-  },
-  modelGridName: {
-    fontSize: FontSize.xs,
-    fontWeight: '600',
-    lineHeight: 16,
-  },
-  selectorHint: {
-    marginTop: Spacing.xs,
-    fontSize: FontSize.xs,
-    fontWeight: '600',
-  },
-  instructionWrap: {
+  attachActionsLeft: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     gap: Spacing.sm,
-    borderRadius: BorderRadius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm + 2,
   },
-  instructionInput: {
-    flex: 1,
-    fontSize: FontSize.md,
-    lineHeight: 22,
-    minHeight: 60,
-    paddingTop: 0,
-    paddingBottom: 0,
-    textAlignVertical: 'top',
+  minimalMediaBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 36,
+    paddingHorizontal: 13,
+    borderRadius: BorderRadius.full,
   },
-  instructionHint: {
-    fontSize: FontSize.xs,
-    marginTop: Spacing.xs,
-    lineHeight: 18,
-  },
-  rewardedAdsHint: {
-    fontSize: FontSize.xs,
-    marginTop: Spacing.sm,
-    lineHeight: 18,
+  minimalMediaBtnText: {
+    fontSize: FontSize.xs + 1,
     fontWeight: '600',
   },
-  responsesHeader: {
-    marginBottom: Spacing.sm,
+  proInlineText: {
+    fontSize: 10,
+    fontWeight: '800',
   },
-  responsesTitle: {
-    fontSize: FontSize.xxl,
+  charCountText: {
+    fontSize: FontSize.xs,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+  },
+  pageHeadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: Spacing.lg,
+    gap: Spacing.md,
+  },
+  pageTitle: {
+    fontSize: 24,
     fontWeight: '800',
     letterSpacing: -0.4,
   },
-  responsesSub: {
+  pageSubtitle: {
     fontSize: FontSize.sm,
-    fontWeight: '500',
-    marginTop: 4,
+    fontWeight: '400',
+    marginTop: 3,
   },
-  resultsActions: {
-    marginTop: Spacing.xl,
-    gap: Spacing.md,
-  },
-  audienceSectionTitle: {
-    fontSize: FontSize.md,
-    fontWeight: '800',
-    marginBottom: Spacing.xs,
-  },
-  audienceOption: {
+  webPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: Spacing.md,
-    paddingHorizontal: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
+    gap: 6,
+    height: 36,
+    paddingHorizontal: 13,
+    borderRadius: BorderRadius.full,
   },
-  audienceOptionText: {
+  webPillText: {
+    fontSize: FontSize.xs + 1,
+    fontWeight: '700',
+  },
+  flatListWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    marginTop: Spacing.xs,
+  },
+  flatModelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.md,
+  },
+  flatModelMeta: {
     flex: 1,
     minWidth: 0,
   },
-  audienceOptionTitle: {
+  flatModelBrand: {
     fontSize: FontSize.md,
     fontWeight: '700',
   },
-  audienceOptionSub: {
+  flatModelTier: {
     fontSize: FontSize.xs,
-    lineHeight: 16,
     marginTop: 2,
   },
-  publishBtn: {
-    flexDirection: 'row',
+  flatCheckCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: Spacing.lg,
-    borderRadius: BorderRadius.lg,
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 12,
-    elevation: 5,
   },
-  publishBtnText: {
-    fontSize: FontSize.lg,
-    fontWeight: '800',
-  },
-  discardBtn: {
+  inlineProHint: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: Spacing.md,
-    borderRadius: BorderRadius.lg,
-    borderWidth: 1,
+    gap: 8,
+    marginTop: Spacing.lg,
   },
-  discardBtnText: {
+  inlineProHintText: {
+    flex: 1,
+    fontSize: FontSize.xs,
+    lineHeight: 18,
+  },
+  flatSection: {
+    paddingVertical: Spacing.md + 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  flatSectionNoBorder: {
+    paddingVertical: Spacing.md + 2,
+  },
+  flatSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: Spacing.xs,
+  },
+  flatSectionTitle: {
     fontSize: FontSize.md,
+    fontWeight: '700',
+  },
+  flatSectionSub: {
+    fontSize: FontSize.xs + 1,
+    lineHeight: 18,
+    marginTop: 2,
+  },
+  openInstructionRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.xs,
+  },
+  openInstructionInput: {
+    flex: 1,
+    minHeight: 68,
+    fontSize: FontSize.md,
+    textAlignVertical: 'top',
+    paddingVertical: 4,
+    paddingHorizontal: 0,
+  },
+  flatToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: Spacing.md + 4,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  visibilitySegmentRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+  },
+  visibilitySegmentBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 40,
+    borderRadius: BorderRadius.full,
+  },
+  visibilitySegmentLabel: {
+    fontSize: FontSize.xs + 1,
+    fontWeight: '700',
+  },
+  rewardedAdsNote: {
+    fontSize: FontSize.xs,
+    lineHeight: 18,
+    marginTop: Spacing.md,
+  },
+  bottomBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm + 2,
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.sm + 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  circleBackBtn: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primaryActionBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: Spacing.xl,
+  },
+  primaryActionBtnText: {
+    color: '#FFFFFF',
+    fontSize: FontSize.md,
+    fontWeight: '700',
+  },
+  surpriseFullCenter: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.xxl,
+    gap: Spacing.sm,
+  },
+  surpriseFullTitle: {
+    fontSize: FontSize.xl,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginTop: Spacing.xs,
+  },
+  surpriseFullSub: {
+    fontSize: FontSize.sm + 1,
+    lineHeight: 21,
+    textAlign: 'center',
+  },
+  openRecapHeader: {
+    paddingHorizontal: Spacing.xl,
+    paddingVertical: Spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  openRecapText: {
+    fontSize: FontSize.lg,
+    fontWeight: '700',
+    lineHeight: 26,
+  },
+  answerModelTabsBar: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  answerModelTabsContent: {
+    paddingHorizontal: Spacing.xl,
+    gap: Spacing.lg,
+  },
+  answerUnderlineTab: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 12,
+    borderBottomWidth: 2,
+  },
+  answerUnderlineTabText: {
+    fontSize: FontSize.sm,
+  },
+  openAnswerPage: {
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.md,
+    paddingBottom: Spacing.xxxl,
+  },
+  publishFooter: {
+    paddingHorizontal: Spacing.xl,
+    paddingTop: Spacing.sm + 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.sm + 2,
+  },
+  visibilityMiniPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    height: 34,
+    borderRadius: BorderRadius.full,
+  },
+  visibilityMiniLabel: {
+    fontSize: FontSize.xs,
     fontWeight: '700',
   },
   errorRoot: {
     flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: Spacing.lg,
-  },
-  errorCard: {
-    borderRadius: BorderRadius.xl + 4,
-    borderWidth: 1,
-    padding: Spacing.xxl,
-    alignItems: 'center',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.08,
-    shadowRadius: 16,
-    elevation: 4,
-  },
-  errorIconRing: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: Spacing.lg,
+    paddingHorizontal: Spacing.xxl,
+    gap: Spacing.sm,
   },
   errorTitle: {
-    fontSize: FontSize.xxl,
+    fontSize: FontSize.xl,
     fontWeight: '800',
     textAlign: 'center',
-    marginBottom: Spacing.sm,
   },
   errorBody: {
     fontSize: FontSize.md,
     textAlign: 'center',
     lineHeight: 22,
-    marginBottom: Spacing.xl,
+    marginBottom: Spacing.md,
   },
   errorCta: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    height: 46,
     paddingHorizontal: Spacing.xxl,
-    paddingVertical: Spacing.md,
-    borderRadius: BorderRadius.lg,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   errorCtaText: {
+    color: '#FFFFFF',
     fontSize: FontSize.md,
     fontWeight: '700',
   },

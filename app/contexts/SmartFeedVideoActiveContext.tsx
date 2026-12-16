@@ -1,4 +1,5 @@
 import React, { useSyncExternalStore } from 'react';
+import { Platform } from 'react-native';
 
 export type SmartFeedVideoResume = {
   postId: string;
@@ -45,6 +46,7 @@ let store: SmartFeedVideoStore = {
 const listeners = new Set<() => void>();
 const heroRects = new Map<string, SmartFeedHeroRect>();
 const firstFrameListeners = new Map<string, Set<() => void>>();
+const readyCardPostIds = new Set<string>();
 
 const NEIGHBOR_MOUNT_RESUME_DELAY_MS = 420;
 let neighborMountDeferred = false;
@@ -113,11 +115,20 @@ export function subscribeSmartFeedCardFirstFrame(postId: string, listener: () =>
 }
 
 export function emitSmartFeedCardFirstFrame(postId: string): void {
+  readyCardPostIds.add(postId);
   const set = firstFrameListeners.get(postId);
   if (!set) return;
   for (const listener of [...set]) {
     listener();
   }
+}
+
+export function clearSmartFeedCardFirstFrame(postId: string): void {
+  readyCardPostIds.delete(postId);
+}
+
+export function isSmartFeedCardFirstFrameReady(postId: string): boolean {
+  return readyCardPostIds.has(postId);
 }
 
 export function toggleSmartFeedVideoMuted(): boolean {
@@ -196,9 +207,10 @@ export function useSmartFeedVideoShouldMount(postId: string): boolean {
   return useSyncExternalStore(
     subscribe,
     () =>
-      !store.streamSuspended &&
-      (store.activePostId === postId ||
-        (!neighborMountDeferred && store.mountPostIds.includes(postId))),
+      (Platform.OS === 'ios' && store.streamSuspended && store.activePostId === postId) ||
+      (!store.streamSuspended &&
+        (store.activePostId === postId ||
+          (!neighborMountDeferred && store.mountPostIds.includes(postId)))),
     () => false,
   );
 }

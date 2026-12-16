@@ -102,10 +102,12 @@ const styles = StyleSheet.create({
   avatarImg: {
     width: '100%',
     height: '100%',
+    borderRadius: 999,
   },
   avatarFallback: {
     width: '100%',
     height: '100%',
+    borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
   },

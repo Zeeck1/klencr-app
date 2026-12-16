@@ -132,7 +132,7 @@ export function NotificationsScreen({ userId }: NotificationsScreenProps) {
         return;
       }
 
-      if (type === 'comment' || type === 'reaction') {
+      if (type === 'comment' || type === 'advice' || type === 'reply' || type === 'reaction' || group.post_id) {
         if (!group.post_id) {
           Alert.alert('Unavailable', 'This post is no longer available.');
           return;
@@ -144,8 +144,10 @@ export function NotificationsScreen({ userId }: NotificationsScreenProps) {
             Alert.alert('Unavailable', 'This post is no longer available.');
             return;
           }
+          const isAdviceNotif = type === 'comment' || type === 'advice' || type === 'reply';
           openPostInApp(navigation.getParent() ?? navigation, post, {
             returnTo: { type: 'tab', screen: 'Notifications' },
+            initialOpenAdvices: isAdviceNotif,
           });
         } catch {
           Alert.alert('Error', 'Could not open this notification. Please try again.');

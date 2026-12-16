@@ -84,7 +84,13 @@ export interface Comment {
   /** Set when this advice is a reply; must reference another row on the same post. */
   parent_id?: string | null;
   /** `is_premium` included when loaded from API or realtime with profile join. */
-  user?: Pick<User, 'display_name' | 'avatar_url'> & { is_premium?: boolean };
+  user?: Pick<User, 'display_name' | 'avatar_url'> & { id?: string; is_premium?: boolean };
+  likes_count?: number;
+  liked_by_me?: boolean;
+  ai_mention?: {
+    model_name: 'claude' | 'chatgpt' | 'gemini' | 'grok';
+    prompt_text: string;
+  } | null;
 }
 
 export interface UserPushToken {

@@ -34,6 +34,7 @@ export type RootStackParamList = {
   /** Full-screen text/photo post detail pushed on the native stack (native swipe-back). */
   SmartFeedPostDetail: {
     post: QuestionWithAnswers;
+    initialOpenAdvices?: boolean;
   };
   /** Full-screen video opened from Smart Feed card tap. */
   SmartFeedVideoDetail: {
@@ -42,6 +43,7 @@ export type RootStackParamList = {
     initialPositionMs?: number;
     /** Smart Feed snapshot for horizontal video paging context. */
     seedPosts?: QuestionWithAnswers[];
+    initialOpenAdvices?: boolean;
   };
   CreateQuestion: undefined;
   UserProfile: {

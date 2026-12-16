@@ -120,10 +120,62 @@ function buildVisionDataUrl(base64: string, mimeType?: string | null): string {
   return `data:${mime};base64,${base64.replace(/\s/g, '')}`;
 }
 
+function isSafePublicMediaUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      return false;
+    }
+    if (
+      /^0\./.test(host) ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+    ) {
+      return false;
+    }
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80') ||
+      host.startsWith('::ffff:')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchImageAsDataUrl(imageUrl: string): Promise<string> {
-  const res = await fetch(imageUrl, { redirect: 'follow' });
-  if (!res.ok) {
-    throw new Error(`Could not fetch image (${res.status})`);
+  let currentUrl = imageUrl;
+  let res: Response | null = null;
+  for (let hop = 0; hop <= 3; hop++) {
+    if (!isSafePublicMediaUrl(currentUrl)) {
+      throw new Error('Blocked unsafe image URL');
+    }
+    res = await fetch(currentUrl, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) break;
+      currentUrl = new URL(loc, currentUrl).href;
+      continue;
+    }
+    break;
+  }
+  if (!res || !res.ok) {
+    throw new Error(`Could not fetch image (${res?.status ?? 0})`);
   }
 
   const buffer = await res.arrayBuffer();
@@ -322,6 +374,12 @@ serve(async (req) => {
     let result;
 
     if (typeof body.imageBase64 === 'string' && body.imageBase64.trim().length > 0) {
+      if (body.imageBase64.length > Math.ceil(VISION_FETCH_MAX_BYTES * 1.4)) {
+        return new Response(JSON.stringify({ error: 'Image payload too large' }), {
+          status: 413,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
       result = await moderateImageBase64(body.imageBase64, body.mimeType, apiKey);
     } else if (typeof body.imageUrl === 'string' && body.imageUrl.trim().length > 0) {
       result = await moderateImageUrl(body.imageUrl.trim(), apiKey);

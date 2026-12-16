@@ -226,11 +226,22 @@ export function releaseSharedVideoPlayer(
  */
 export function useSharedVideoPlayer(
   videoUrl: string | null | undefined,
-  opts?: { muted?: boolean; keepPlayingOnUnmount?: boolean },
+  opts?: {
+    muted?: boolean;
+    keepPlayingOnUnmount?: boolean;
+    shouldKeepPlayingOnUnmount?: () => boolean;
+  },
 ): VideoPlayer | null {
   const heldRef = useRef<{ url: string; player: VideoPlayer } | null>(null);
   const keepPlayingRef = useRef(opts?.keepPlayingOnUnmount ?? true);
   keepPlayingRef.current = opts?.keepPlayingOnUnmount ?? true;
+  const shouldKeepPlayingGetterRef = useRef(opts?.shouldKeepPlayingOnUnmount);
+  shouldKeepPlayingGetterRef.current = opts?.shouldKeepPlayingOnUnmount;
+
+  const resolveKeepPlayingOnUnmount = () =>
+    shouldKeepPlayingGetterRef.current
+      ? shouldKeepPlayingGetterRef.current()
+      : keepPlayingRef.current;
 
   if (videoUrl) {
     if (!heldRef.current || heldRef.current.url !== videoUrl) {
@@ -243,7 +254,9 @@ export function useSharedVideoPlayer(
       };
     }
   } else if (heldRef.current) {
-    releaseSharedVideoPlayer(heldRef.current.url, { immediatePause: !keepPlayingRef.current });
+    releaseSharedVideoPlayer(heldRef.current.url, {
+      immediatePause: !resolveKeepPlayingOnUnmount(),
+    });
     heldRef.current = null;
   }
 
@@ -252,7 +265,7 @@ export function useSharedVideoPlayer(
       if (heldRef.current) {
         const url = heldRef.current.url;
         heldRef.current = null;
-        releaseSharedVideoPlayer(url, { immediatePause: !keepPlayingRef.current });
+        releaseSharedVideoPlayer(url, { immediatePause: !resolveKeepPlayingOnUnmount() });
       }
     };
   }, []);

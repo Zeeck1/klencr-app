@@ -19,13 +19,20 @@ export type AiResponseCopyWrapProps = {
   plainText: string;
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  /** Optional control rendered directly below the copy icon (e.g. AI answer reactions). */
+  belowCopyControl?: React.ReactNode;
 };
 
 /**
  * AI answer body wrapper: web shows a Copy control on hover; native shows a copy icon
  * beside the text. Copies the sanitized plain-text answer.
  */
-export function AiResponseCopyWrap({ plainText, children, style }: AiResponseCopyWrapProps) {
+export function AiResponseCopyWrap({
+  plainText,
+  children,
+  style,
+  belowCopyControl,
+}: AiResponseCopyWrapProps) {
   const { colors } = useTheme();
   const [hovered, setHovered] = useState(false);
   const canCopy = plainText.trim().length > 0;
@@ -77,13 +84,16 @@ export function AiResponseCopyWrap({ plainText, children, style }: AiResponseCop
   ) : null;
 
   if (Platform.OS !== 'web') {
-    if (!canCopy) {
+    if (!canCopy && !belowCopyControl) {
       return <View style={style}>{children}</View>;
     }
     return (
       <View style={[styles.row, style]}>
         <View style={styles.rowBody}>{children}</View>
-        {copyControl}
+        <View style={styles.rightCol}>
+          {copyControl}
+          {belowCopyControl}
+        </View>
       </View>
     );
   }
@@ -118,6 +128,12 @@ const styles = StyleSheet.create({
     minWidth: 0,
     alignSelf: 'stretch',
     flexShrink: 1,
+  },
+  rightCol: {
+    alignItems: 'center',
+    gap: 6,
+    marginLeft: Spacing.sm,
+    flexShrink: 0,
   },
   webWrap: {
     position: 'relative',

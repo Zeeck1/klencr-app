@@ -107,16 +107,18 @@ export function AiImageCard({ url, alt, isDark, colors }: AiImageCardProps) {
 
 const styles = StyleSheet.create({
   card: {
+    width: '72%',
+    maxWidth: 260,
     borderWidth: 1,
-    borderRadius: BorderRadius.lg + 2,
+    borderRadius: BorderRadius.xl,
     marginTop: Spacing.sm,
     overflow: 'hidden',
   },
   mediaWrap: {
     width: '100%',
-    minHeight: 168,
-    maxHeight: 320,
-    aspectRatio: 16 / 10,
+    minHeight: 220,
+    maxHeight: 360,
+    aspectRatio: 9 / 14,
     position: 'relative',
   },
   image: {

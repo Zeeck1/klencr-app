@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { memo, useCallback, useEffect, useId, useMemo, useRef } from 'react';
 import {
   View,
   Modal,
@@ -6,7 +6,10 @@ import {
   StyleSheet,
   useWindowDimensions,
   Platform,
+  Keyboard,
+  BackHandler,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import {
   Gesture,
   GestureDetector,
@@ -18,9 +21,11 @@ import Animated, {
   useSharedValue,
   withSpring,
   withTiming,
+  type SharedValue,
 } from 'react-native-reanimated';
 import { SmartFeedAdvices } from './SmartFeedAdvices';
 import { useTheme } from '../contexts/ThemeContext';
+import { useSmartFeedAdvicesOverlayHost } from '../contexts/SmartFeedAdvicesOverlayContext';
 import { BorderRadius, Spacing } from '../constants/theme';
 import type { AiAnswer } from '../types/database';
 
@@ -35,13 +40,16 @@ type SmartFeedAdvicesSheetProps = {
   /** Max height as a fraction of screen height (default 0.7). */
   maxHeightRatio?: number;
   /**
-   * `modal` — RN Modal (feed cards).
-   * `overlay` — absolute bottom layer without Modal (avoids black backdrop on video scroll).
+   * `modal` — delegates to screen-level overlay host when available (or RN Modal fallback).
+   * `overlay` — absolute bottom layer without Modal (stays behind pushed stack screens like UserProfile).
    */
   host?: 'modal' | 'overlay';
+  initialTab?: 'advice' | 'ai_responses';
+  initialModel?: import('../types/models').AiModelName | null;
+  externalTranslateY?: SharedValue<number>;
 };
 
-function SmartFeedAdvicesSheetComponent({
+function SmartFeedAdvicesSheetBody({
   visible,
   onClose,
   postId,
@@ -51,30 +59,49 @@ function SmartFeedAdvicesSheetComponent({
   onUserPress,
   maxHeightRatio = 0.7,
   host = 'modal',
+  initialTab = 'advice',
+  initialModel = null,
+  externalTranslateY,
 }: SmartFeedAdvicesSheetProps) {
   const { colors } = useTheme();
+  const isScreenFocused = useIsFocused();
   const { height: windowHeight } = useWindowDimensions();
   const panelHeight = Math.round(windowHeight * maxHeightRatio);
 
-  const translateY = useSharedValue(0);
+  const internalTranslateY = useSharedValue(host === 'overlay' ? panelHeight : 0);
+  const translateY = externalTranslateY ?? internalTranslateY;
   const scrollOffsetY = useSharedValue(0);
   const dragStartScrollY = useSharedValue(0);
   const dragAnchorY = useSharedValue(0);
   const isDraggingSheet = useSharedValue(false);
   const closingRef = useRef(false);
+  const openSessionRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (visible) {
-      closingRef.current = false;
+    if (!visible) {
+      openSessionRef.current = null;
+      return;
+    }
+    const sessionKey = `${postId}:${host}`;
+    if (openSessionRef.current === sessionKey) return;
+    openSessionRef.current = sessionKey;
+
+    closingRef.current = false;
+    scrollOffsetY.value = 0;
+    dragStartScrollY.value = 0;
+    dragAnchorY.value = 0;
+    isDraggingSheet.value = false;
+    if (host === 'overlay') {
+      translateY.value = panelHeight;
+      translateY.value = withTiming(0, { duration: 210 });
+    } else {
       translateY.value = 0;
-      scrollOffsetY.value = 0;
-      dragStartScrollY.value = 0;
-      dragAnchorY.value = 0;
-      isDraggingSheet.value = false;
     }
   }, [
     visible,
     postId,
+    host,
+    panelHeight,
     translateY,
     scrollOffsetY,
     dragStartScrollY,
@@ -82,11 +109,42 @@ function SmartFeedAdvicesSheetComponent({
     isDraggingSheet,
   ]);
 
-  const triggerClose = useCallback(() => {
+  const finishClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
     onClose();
   }, [onClose]);
+
+  const triggerClose = useCallback(() => {
+    if (closingRef.current) return;
+    Keyboard.dismiss();
+    if (host === 'overlay') {
+      closingRef.current = true;
+      translateY.value = withTiming(panelHeight, { duration: 170 }, (finished) => {
+        if (finished) runOnJS(onClose)();
+      });
+      return;
+    }
+    finishClose();
+  }, [finishClose, host, onClose, panelHeight, translateY]);
+
+  useEffect(() => {
+    if (!visible || host !== 'overlay' || !isScreenFocused) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      triggerClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [host, isScreenFocused, triggerClose, visible]);
+
+  const handleUserPress = useCallback(
+    (userId: string) => {
+      if (!onUserPress) return;
+      Keyboard.dismiss();
+      onUserPress(userId);
+    },
+    [onUserPress],
+  );
 
   const makeHeaderPanGesture = useCallback(
     () =>
@@ -101,7 +159,7 @@ function SmartFeedAdvicesSheetComponent({
             e.translationY > threshold || (e.translationY > 28 && e.velocityY > 450);
           if (shouldClose) {
             translateY.value = withTiming(panelHeight, { duration: 170 }, (finished) => {
-              if (finished) runOnJS(triggerClose)();
+              if (finished) runOnJS(finishClose)();
             });
           } else {
             translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
@@ -112,7 +170,7 @@ function SmartFeedAdvicesSheetComponent({
             translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
           }
         }),
-    [panelHeight, translateY, triggerClose],
+    [finishClose, panelHeight, translateY],
   );
 
   const handlePanGesture = useMemo(() => makeHeaderPanGesture(), [makeHeaderPanGesture]);
@@ -161,7 +219,7 @@ function SmartFeedAdvicesSheetComponent({
             pull > threshold || (startedAtTop && pull > 28 && e.velocityY > 450);
           if (shouldClose) {
             translateY.value = withTiming(panelHeight, { duration: 170 }, (finished) => {
-              if (finished) runOnJS(triggerClose)();
+              if (finished) runOnJS(finishClose)();
             });
           } else {
             translateY.value = withSpring(0, { damping: 24, stiffness: 300 });
@@ -176,11 +234,11 @@ function SmartFeedAdvicesSheetComponent({
     [
       dragAnchorY,
       dragStartScrollY,
+      finishClose,
       isDraggingSheet,
       panelHeight,
       scrollOffsetY,
       translateY,
-      triggerClose,
     ],
   );
 
@@ -222,13 +280,15 @@ function SmartFeedAdvicesSheetComponent({
           adviceCount={adviceCount}
           aiAnswers={aiAnswers}
           blockSiblingPressRef={blockSiblingPressRef}
-          onUserPress={onUserPress}
+          onUserPress={onUserPress ? handleUserPress : undefined}
           presentation="sheet"
           onClose={triggerClose}
           sheetHost={host}
           sheetScrollOffsetY={scrollOffsetY}
           sheetHeaderPanGesture={tabHeaderPanGesture}
           sheetScrollDismissGesture={scrollDismissPanGesture}
+          initialTab={initialTab}
+          initialModel={initialModel}
         />
       </View>
     </Animated.View>
@@ -245,7 +305,7 @@ function SmartFeedAdvicesSheetComponent({
 
   return (
     <Modal
-      visible={visible}
+      visible={visible && isScreenFocused}
       transparent
       animationType="slide"
       statusBarTranslucent
@@ -258,6 +318,67 @@ function SmartFeedAdvicesSheetComponent({
       </GestureHandlerRootView>
     </Modal>
   );
+}
+
+function SmartFeedAdvicesSheetComponent(props: SmartFeedAdvicesSheetProps) {
+  const overlayHost = useSmartFeedAdvicesOverlayHost();
+  const instanceId = useId();
+  const {
+    visible,
+    host = 'modal',
+    postId,
+    adviceCount,
+    aiAnswers,
+    blockSiblingPressRef,
+    onUserPress,
+    onClose,
+    maxHeightRatio,
+  } = props;
+
+  const usePortaledOverlay = host === 'modal' && overlayHost !== null;
+
+  useEffect(() => {
+    if (!usePortaledOverlay || !overlayHost) return;
+    if (visible) {
+      overlayHost.mountOverlay({
+        id: instanceId,
+        postId,
+        adviceCount,
+        aiAnswers,
+        blockSiblingPressRef,
+        onUserPress,
+        onClose,
+        maxHeightRatio,
+      });
+    } else {
+      overlayHost.unmountOverlay(instanceId);
+    }
+  }, [
+    adviceCount,
+    aiAnswers,
+    blockSiblingPressRef,
+    instanceId,
+    maxHeightRatio,
+    onClose,
+    onUserPress,
+    overlayHost,
+    postId,
+    usePortaledOverlay,
+    visible,
+  ]);
+
+  useEffect(() => {
+    if (!usePortaledOverlay || !overlayHost) return;
+    return () => {
+      overlayHost.unmountOverlay(instanceId);
+    };
+  }, [instanceId, overlayHost, usePortaledOverlay]);
+
+  if (usePortaledOverlay) {
+    return null;
+  }
+
+  return <SmartFeedAdvicesSheetBody {...props} />;
 }
 
 const styles = StyleSheet.create({

@@ -6,6 +6,8 @@ import { ReactionBar } from './ReactionBar';
 import { ReactorStack } from './ReactorStack';
 import { SmartFeedAdviceToggle } from './SmartFeedAdviceToggle';
 import { SavePostButton } from './SavePostButton';
+import { LeaderboardRankPill } from './LeaderboardRankPill';
+import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
 import type { ReactionCounts } from '../types/database';
 import { BorderRadius, Spacing } from '../constants/theme';
 
@@ -24,6 +26,7 @@ type SmartFeedMediaEngagementProps = {
   userSaved?: boolean;
   canSave?: boolean;
   onSavedChange?: (saved: boolean) => void;
+  leaderboardRank?: LeaderboardRank;
 };
 
 function SmartFeedMediaEngagementComponent({
@@ -41,6 +44,7 @@ function SmartFeedMediaEngagementComponent({
   userSaved = false,
   canSave = true,
   onSavedChange,
+  leaderboardRank,
 }: SmartFeedMediaEngagementProps) {
   const { colors, isDark } = useTheme();
 
@@ -55,17 +59,6 @@ function SmartFeedMediaEngagementComponent({
             onReactionChange={onReactionChange}
             variant="media"
           />
-          {showReactors ? (
-            <ReactorStack
-              postId={postId}
-              totalCount={reactorTotal}
-              refreshKey={reactorRefreshKey}
-              onUserPress={onUserPress}
-              variant="compact"
-              showReactionBadge
-              style={styles.reactorStack}
-            />
-          ) : null}
         </View>
         <View style={styles.actionsRight}>
           <SavePostButton postId={postId} saved={userSaved} disabled={!canSave} onSavedChange={onSavedChange} size="sm" showAddedToast />
@@ -77,6 +70,25 @@ function SmartFeedMediaEngagementComponent({
           />
         </View>
       </View>
+      {showReactors || leaderboardRank ? (
+        <View style={styles.reactorRankRow}>
+          <View style={styles.reactorStackWrap}>
+            {showReactors ? (
+              <ReactorStack
+                postId={postId}
+                totalCount={reactorTotal}
+                refreshKey={reactorRefreshKey}
+                onUserPress={onUserPress}
+                variant="compact"
+                showReactionBadge
+              />
+            ) : null}
+          </View>
+          {leaderboardRank ? (
+            <LeaderboardRankPill rank={leaderboardRank} variant="badge" />
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -103,8 +115,17 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: Spacing.sm,
   },
-  reactorStack: {
-    marginTop: Spacing.xs,
+  reactorRankRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm,
+    marginTop: Spacing.sm,
+  },
+  reactorStackWrap: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'flex-start',
   },
   actionsRight: {
     flexDirection: 'row',

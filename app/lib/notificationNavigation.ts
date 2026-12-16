@@ -64,7 +64,7 @@ export async function navigateFromPushNotification(
     return;
   }
 
-  if (type === 'comment' || type === 'reaction') {
+  if (type === 'comment' || type === 'advice' || type === 'reply' || type === 'reaction') {
     if (!data.postId) {
       navigation.navigate('Main', { screen: 'Notifications' });
       return;
@@ -75,8 +75,10 @@ export async function navigateFromPushNotification(
         Alert.alert('Unavailable', 'This post is no longer available.');
         return;
       }
+      const isAdviceNotif = type === 'comment' || type === 'advice' || type === 'reply';
       openPostInApp(navigation, post, {
         returnTo: { type: 'tab', screen: 'Notifications' },
+        initialOpenAdvices: isAdviceNotif,
       });
     } catch {
       Alert.alert('Error', 'Could not open this notification. Please try again.');

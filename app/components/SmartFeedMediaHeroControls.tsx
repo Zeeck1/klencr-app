@@ -37,9 +37,6 @@ export function SmartFeedMediaHeroControls({
           ) : (
             <View style={styles.iconSpacer} />
           )}
-          {leaderboardRank ? (
-            <LeaderboardRankPill rank={leaderboardRank} variant="badge" overlay />
-          ) : null}
         </View>
         {onOpenPostMenu ? (
           <TouchableOpacity

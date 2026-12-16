@@ -52,6 +52,7 @@ type SmartFeedCarouselItemProps = {
   textQuadActive?: boolean;
   onToggleTextQuad?: () => void;
   rankByPostId?: Record<string, LeaderboardRank>;
+  initialOpenAdvices?: boolean;
 };
 
 function SmartFeedCarouselItemComponent({
@@ -83,18 +84,17 @@ function SmartFeedCarouselItemComponent({
   textQuadActive = false,
   onToggleTextQuad,
   rankByPostId,
+  initialOpenAdvices = false,
 }: SmartFeedCarouselItemProps) {
   const pageWidth = screenWidth;
   const cardBottom = bottomInset + SMART_FEED_CARD_BOTTOM_RESERVE;
   const resolvedPost = post ?? textPosts?.[0];
   const postType = resolvedPost ? getSmartFeedPostType(resolvedPost) : null;
   const isTextQuad = Boolean(textPosts && textPosts.length > 0);
-  const isVideoCard = postType === 'video';
-
   const animatedCardStyle = useMemo(() => {
     const inputRange = [(index - 1) * pageWidth, index * pageWidth, (index + 1) * pageWidth];
-    const sideScale = isVideoCard ? 0.98 : 0.9;
-    const sideTranslateY = isVideoCard ? 4 : 22;
+    const sideScale = 0.9;
+    const sideTranslateY = 22;
     const transforms = [
       {
         scale: scrollX.interpolate({
@@ -111,18 +111,8 @@ function SmartFeedCarouselItemComponent({
         }),
       },
     ];
-    if (isVideoCard) {
-      return { transform: transforms };
-    }
-    return {
-      opacity: scrollX.interpolate({
-        inputRange,
-        outputRange: [0.58, 1, 0.58],
-        extrapolate: 'clamp',
-      }),
-      transform: transforms,
-    };
-  }, [index, isVideoCard, pageWidth, scrollX]);
+    return { transform: transforms };
+  }, [index, pageWidth, scrollX]);
 
   const isTextSingle = postType === 'text' && !isTextQuad;
   const maxCardHeight = slideHeight - cardOffsetY - cardBottom;
@@ -141,6 +131,16 @@ function SmartFeedCarouselItemComponent({
   );
   const [smartFeedExpanded, setSmartFeedExpanded] = useState(false);
   const openAdvicesRef = useRef<(() => void) | null>(null);
+  const didInitialOpenAdvicesRef = useRef(false);
+
+  useEffect(() => {
+    if (!initialOpenAdvices || didInitialOpenAdvicesRef.current) return;
+    didInitialOpenAdvicesRef.current = true;
+    const t = setTimeout(() => {
+      openAdvicesRef.current?.();
+    }, 140);
+    return () => clearTimeout(t);
+  }, [initialOpenAdvices]);
   const outerScrollRef = useRef<{
     scrollTo?: (opts: { y: number; animated?: boolean }) => void;
     getNode?: () => { scrollTo?: (opts: { y: number; animated?: boolean }) => void } | null;

@@ -21,7 +21,7 @@ export function SmartFeedVideoDetailScreen() {
   const route = useRoute<SmartFeedVideoDetailRoute>();
   const navigation = useNavigation<Nav>();
   const isFocused = useIsFocused();
-  const { post, initialPositionMs = 0, seedPosts } = route.params;
+  const { post, initialPositionMs = 0, seedPosts, initialOpenAdvices = false } = route.params;
   const returningToSmartFeed = Boolean(seedPosts && seedPosts.length > 0);
   const handoffPersistedRef = useRef(false);
 
@@ -79,6 +79,7 @@ export function SmartFeedVideoDetailScreen() {
       onOpenUserProfile={handleOpenUserProfile}
       onPostDeleted={handleImmediateExit}
       onAuthorBlocked={handleImmediateExit}
+      initialOpenAdvices={initialOpenAdvices}
     />
   );
 }

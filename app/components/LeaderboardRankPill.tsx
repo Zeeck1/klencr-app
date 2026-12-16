@@ -1,8 +1,10 @@
 import React from 'react';
-import { View, Text, StyleSheet, Platform } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useTheme } from '../contexts/ThemeContext';
 import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
+import type { RootStackParamList } from '../navigation/types';
 import { FontSize, BorderRadius, Spacing } from '../constants/theme';
 
 const PALETTES: Record<
@@ -69,6 +71,7 @@ export function LeaderboardRankPill({
   overlay = false,
 }: LeaderboardRankPillProps) {
   const { isDark } = useTheme();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const p = PALETTES[rank];
   const bg = overlay
     ? isDark
@@ -78,39 +81,25 @@ export function LeaderboardRankPill({
       ? p.bgDark
       : p.bgLight;
   const fg = isDark ? p.fgDark : p.fgLight;
-  const trophyTileBg = isDark ? p.trophyTileDark : p.trophyTileLight;
-  const trophySize = rank === 1 ? 18 : rank === 2 ? 16 : 15;
 
-  if (variant === 'badge') {
-    return (
-      <View
-        style={[
-          styles.badge,
-          { backgroundColor: bg, borderColor: overlay ? `${p.border}88` : p.border },
-          overlay ? styles.badgeOverlay : null,
-        ]}
-        pointerEvents="none"
-        accessibilityRole="text"
-        accessibilityLabel={`Top ${rank} on leaderboard`}
-      >
-        <View style={[styles.badgeTrophyTile, { backgroundColor: trophyTileBg }]}>
-          <Ionicons name="trophy" size={trophySize} color={p.icon} />
-        </View>
-        <Text style={[styles.badgeRankText, { color: fg }]}>#{rank}</Text>
-      </View>
-    );
-  }
+  const isBadge = variant === 'badge';
 
   return (
-    <View
-      style={[styles.pill, { backgroundColor: bg, borderColor: p.border }]}
-      pointerEvents="none"
-      accessibilityRole="text"
+    <TouchableOpacity
+      onPress={() => navigation.navigate('Leaderboard')}
+      activeOpacity={0.75}
+      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+      style={[
+        isBadge ? styles.badge : styles.pill,
+        { backgroundColor: bg },
+      ]}
+      accessibilityRole="button"
       accessibilityLabel={`Top ${rank} on leaderboard`}
     >
-      <Ionicons name="trophy" size={13} color={p.icon} />
-      <Text style={[styles.pillText, { color: fg }]}>#{rank}</Text>
-    </View>
+      <Text style={[isBadge ? styles.badgeRankText : styles.pillText, { color: fg }]}>
+        #{rank}
+      </Text>
+    </TouchableOpacity>
   );
 }
 
@@ -131,20 +120,10 @@ const styles = StyleSheet.create({
   pill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    justifyContent: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 4,
     borderRadius: BorderRadius.full,
-    borderWidth: StyleSheet.hairlineWidth,
-    ...Platform.select({
-      ios: {
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 1 },
-        shadowOpacity: 0.1,
-        shadowRadius: 3,
-      },
-      default: { elevation: 2 },
-    }),
   },
   pillText: {
     fontSize: FontSize.xs,
@@ -153,35 +132,14 @@ const styles = StyleSheet.create({
   badge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: BorderRadius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    ...Platform.select({
-      ios: {
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.14,
-        shadowRadius: 6,
-      },
-      default: { elevation: 3 },
-    }),
-  },
-  badgeOverlay: {
-    borderWidth: 1,
-  },
-  badgeTrophyTile: {
-    width: 30,
-    height: 30,
-    borderRadius: 10,
-    alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: BorderRadius.full,
   },
   badgeRankText: {
-    fontSize: FontSize.sm,
+    fontSize: FontSize.xs + 1,
     fontWeight: '800',
     letterSpacing: 0.2,
-    paddingRight: 2,
   },
 });

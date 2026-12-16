@@ -166,7 +166,7 @@ const TAB_LABELS: Record<ProfileTab, string> = {
 const COLLAPSED_TITLE_START = 140;
 const COLLAPSED_TITLE_END = 220;
 const MAX_COVER_PULL = 220;
-const DEFAULT_COVER_EXTRA_GAP = 116;
+const DEFAULT_COVER_EXTRA_GAP = 76;
 
 type TwoDotRefreshLoaderProps = {
   scrollY: Animated.Value;
@@ -341,19 +341,53 @@ export function ProfileScreen({
   const [profileImageViewerVisible, setProfileImageViewerVisible] = useState(false);
   const [profileImageViewerUri, setProfileImageViewerUri] = useState<string | null>(null);
 
+  const pendingMenuActionRef = useRef<'share' | 'report' | null>(null);
+  const pendingMenuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPendingMenuTimer = useCallback(() => {
+    if (pendingMenuTimerRef.current) {
+      clearTimeout(pendingMenuTimerRef.current);
+      pendingMenuTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearPendingMenuTimer(), [clearPendingMenuTimer]);
+
+  const runPendingMenuAction = useCallback(() => {
+    clearPendingMenuTimer();
+    const action = pendingMenuActionRef.current;
+    if (!action) return;
+    pendingMenuActionRef.current = null;
+    const name = profileUser?.display_name ?? 'User';
+    if (action === 'share') {
+      void shareUserProfile(profileUserId, name).catch((err) => {
+        Alert.alert('Could not share', err instanceof Error ? err.message : 'Please try again.');
+      });
+    } else if (action === 'report') {
+      promptReportUserProfile(profileUserId, name, {
+        reportedEmail: profileUser?.email ?? null,
+      });
+    }
+  }, [clearPendingMenuTimer, profileUser?.display_name, profileUser?.email, profileUserId]);
+
   const closeProfileMenu = useCallback(() => {
     setProfileMenuVisible(false);
   }, []);
 
   const handleShareProfile = useCallback(() => {
-    setProfileMenuVisible(false);
     const name = profileUser?.display_name ?? 'User';
-    setTimeout(() => {
+    if (!profileMenuVisible) {
       void shareUserProfile(profileUserId, name).catch((err) => {
         Alert.alert('Could not share', err instanceof Error ? err.message : 'Please try again.');
       });
-    }, 180);
-  }, [profileUser?.display_name, profileUserId]);
+      return;
+    }
+    pendingMenuActionRef.current = 'share';
+    clearPendingMenuTimer();
+    setProfileMenuVisible(false);
+    // Fallback for platforms where Modal.onDismiss does not fire (e.g. Android)
+    pendingMenuTimerRef.current = setTimeout(runPendingMenuAction, 420);
+  }, [clearPendingMenuTimer, profileMenuVisible, profileUser?.display_name, profileUserId, runPendingMenuAction]);
 
   const handleCopyProfileLink = useCallback(() => {
     setProfileMenuVisible(false);
@@ -363,13 +397,11 @@ export function ProfileScreen({
   }, [profileUserId]);
 
   const handleReportProfile = useCallback(() => {
+    pendingMenuActionRef.current = 'report';
+    clearPendingMenuTimer();
     setProfileMenuVisible(false);
-    const name = profileUser?.display_name ?? 'User';
-    const email = profileUser?.email ?? null;
-    setTimeout(() => {
-      promptReportUserProfile(profileUserId, name, { reportedEmail: email });
-    }, 180);
-  }, [profileUser?.display_name, profileUser?.email, profileUserId]);
+    pendingMenuTimerRef.current = setTimeout(runPendingMenuAction, 420);
+  }, [clearPendingMenuTimer, runPendingMenuAction]);
 
   useEffect(() => {
     if (initialActiveTab) setActiveTab(initialActiveTab);
@@ -1012,7 +1044,7 @@ export function ProfileScreen({
       >
         {profileBackgroundUri && !isLiveVideoCover ? (
           <Pressable
-            style={[styles.coverTapZone, { height: insets.top + 150 }]}
+            style={[styles.coverTapZone, { height: insets.top + 110 }]}
             onPress={() => openProfileImage(stripProfileCoverLayout(profileBackgroundUri))}
             accessibilityRole="button"
             accessibilityLabel="View profile cover image"
@@ -1101,210 +1133,215 @@ export function ProfileScreen({
               </Text>
               {effectiveProfileUser?.is_premium ? <PremiumBlueMark size={18} /> : null}
             </View>
-            {effectiveProfileUser?.bio ? (
-              <Text style={[styles.bannerBioText, styles.bannerHandleShadow]} numberOfLines={3}>
-                {effectiveProfileUser.bio}
+            {effectiveProfileUser?.tags && effectiveProfileUser.tags.length > 0 ? (
+              <Text
+                style={[
+                  styles.bannerBioText,
+                  styles.bannerTagsSoft,
+                  isDark ? styles.bannerTagsDark : styles.bannerTagsLight,
+                  { color: isDark ? 'rgba(255, 255, 255, 0.78)' : 'rgba(0, 0, 0, 0.62)' },
+                ]}
+                numberOfLines={2}
+              >
+                {effectiveProfileUser.tags.slice(0, 3).join(' · ')}
               </Text>
             ) : null}
           </View>
         </View>
       </View>
 
-      {/* ── Lower profile body (tags, stats, CTAs, tabs) moves on pull-to-refresh over solid page background ── */}
+      {/* ── Lower profile body (bio, stats, CTAs, tabs) moves on pull-to-refresh over solid page background ── */}
       <View style={{ backgroundColor: colors.background }}>
-        {/* ── Tags (Left-aligned) ── */}
-        {effectiveProfileUser?.tags && effectiveProfileUser.tags.length > 0 ? (
-        <View style={[styles.bioSection, { paddingHorizontal: Spacing.lg }]}>
-          <View style={styles.tagsRow}>
-            <Ionicons
-              name="pricetag-outline"
-              size={13}
-              color={colors.textSecondary}
-              style={{ marginTop: 1 }}
-            />
-            <Text style={[styles.tagsInlineText, { color: colors.textSecondary }]} numberOfLines={2}>
-              {effectiveProfileUser.tags.slice(0, 3).join(' · ')}
+        {/* ── Bio (Left-aligned) ── */}
+        {effectiveProfileUser?.bio ? (
+          <View style={[styles.bioSection, { paddingHorizontal: Spacing.lg }]}>
+            <Text style={[styles.bioBodyText, { color: colors.text }]}>
+              {effectiveProfileUser.bio}
             </Text>
           </View>
+        ) : null}
+
+        {/* ── Compact Bio-Integrated Metrics (inline count + label) ── */}
+        <View style={[styles.statsCard, { paddingHorizontal: Spacing.lg }]}>
+          {statItems.map((s, index) => {
+            const canSwitch = visibleTabs.includes(s.tab);
+            return (
+              <React.Fragment key={s.label}>
+                {index > 0 ? (
+                  <Text style={[styles.statSeparator, { color: colors.textSecondary }]}>·</Text>
+                ) : null}
+                <TouchableOpacity
+                  style={styles.statCell}
+                  onPress={canSwitch ? () => setActiveTab(s.tab) : undefined}
+                  disabled={!canSwitch}
+                  activeOpacity={0.7}
+                  hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                  accessibilityRole={canSwitch ? 'button' : undefined}
+                  accessibilityLabel={`${s.value} ${s.label}`}
+                >
+                  <Text style={[styles.statValue, { color: colors.text }]} numberOfLines={1}>
+                    {formatCompactStat(s.value)}
+                  </Text>
+                  <Text style={[styles.statLabel, { color: colors.textSecondary }]} numberOfLines={1}>
+                    {s.label}
+                  </Text>
+                </TouchableOpacity>
+              </React.Fragment>
+            );
+          })}
         </View>
-      ) : null}
 
-      {/* ── Stats Row (clean 3-column layout, compact K formatting) ── */}
-      <View style={[styles.statsCard, { paddingHorizontal: Spacing.lg }]}>
-        {statItems.map((s) => {
-          const canSwitch = visibleTabs.includes(s.tab);
-          return (
+        {/* ── Primary Pill CTA + Secondary Square Icon Actions ── */}
+        {isOwnProfile && onEditProfilePress ? (
+          <View style={[styles.profileActionRow, { paddingHorizontal: Spacing.lg }]}>
             <TouchableOpacity
-              key={s.label}
-              style={styles.statCell}
-              onPress={canSwitch ? () => setActiveTab(s.tab) : undefined}
-              disabled={!canSwitch}
-              activeOpacity={0.7}
-              accessibilityRole={canSwitch ? 'button' : undefined}
-              accessibilityLabel={`${s.value} ${s.label}`}
+              style={[styles.primaryPillBtn, { backgroundColor: primaryActionColor }]}
+              onPress={onEditProfilePress}
+              activeOpacity={0.88}
+              accessibilityRole="button"
+              accessibilityLabel="Edit profile"
             >
-              <Text style={[styles.statValue, { color: colors.text }]} numberOfLines={1}>
-                {formatCompactStat(s.value)}
-              </Text>
-              <Text style={[styles.statLabel, { color: colors.textSecondary }]} numberOfLines={1}>
-                {s.label}
-              </Text>
+              <Text style={styles.primaryPillBtnText}>Edit Profile</Text>
             </TouchableOpacity>
-          );
-        })}
-      </View>
 
-      {/* ── Primary Pill CTA + Secondary Square Icon Actions ── */}
-      {isOwnProfile && onEditProfilePress ? (
-        <View style={[styles.profileActionRow, { paddingHorizontal: Spacing.lg }]}>
-          <TouchableOpacity
-            style={[styles.primaryPillBtn, { backgroundColor: primaryActionColor }]}
-            onPress={onEditProfilePress}
-            activeOpacity={0.88}
-            accessibilityRole="button"
-            accessibilityLabel="Edit profile"
-          >
-            <Text style={styles.primaryPillBtnText}>Edit Profile</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.secondarySquareBtn,
-              { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
-            ]}
-            onPress={handleShareProfile}
-            activeOpacity={0.85}
-            accessibilityRole="button"
-            accessibilityLabel="Share profile"
-          >
-            <Ionicons name="share-outline" size={20} color={colors.text} />
-          </TouchableOpacity>
-
-          {onInsightsPress ? (
             <TouchableOpacity
               style={[
                 styles.secondarySquareBtn,
                 { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
               ]}
-              onPress={onInsightsPress}
+              onPress={handleShareProfile}
               activeOpacity={0.85}
               accessibilityRole="button"
-              accessibilityLabel="View insights"
+              accessibilityLabel="Share profile"
             >
-              <Ionicons name="analytics-outline" size={20} color={colors.text} />
+              <Ionicons name="share-outline" size={20} color={colors.text} />
             </TouchableOpacity>
-          ) : null}
-        </View>
-      ) : !isOwnProfile && currentUserId ? (
-        <View style={[styles.profileActionRow, { paddingHorizontal: Spacing.lg }]}>
-          <TouchableOpacity
-            style={[
-              styles.primaryPillBtn,
-              {
-                backgroundColor: isFollowing ? secondarySquareBg : primaryActionColor,
-                borderWidth: isFollowing ? 1 : 0,
-                borderColor: isFollowing ? secondarySquareBorder : 'transparent',
-              },
-            ]}
-            onPress={handleToggleFollow}
-            disabled={followLoading}
-            activeOpacity={0.88}
-            accessibilityRole="button"
-            accessibilityLabel={isFollowing ? SocialLabels.hooked : SocialLabels.hookUserShort}
-          >
-            {followLoading ? (
-              <ActivityIndicator size="small" color={isFollowing ? colors.primary : '#FFFFFF'} />
-            ) : (
-              <Text
+
+            {onInsightsPress ? (
+              <TouchableOpacity
                 style={[
-                  styles.primaryPillBtnText,
-                  { color: isFollowing ? colors.text : '#FFFFFF' },
+                  styles.secondarySquareBtn,
+                  { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
                 ]}
+                onPress={onInsightsPress}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel="View insights"
               >
-                {isFollowing ? SocialLabels.hooked : SocialLabels.hook}
-              </Text>
-            )}
-          </TouchableOpacity>
-
-          {isFollowing ? (
+                <Ionicons name="analytics-outline" size={20} color={colors.text} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        ) : !isOwnProfile && currentUserId ? (
+          <View style={[styles.profileActionRow, { paddingHorizontal: Spacing.lg }]}>
             <TouchableOpacity
               style={[
-                styles.secondarySquareBtn,
-                { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
+                styles.primaryPillBtn,
+                {
+                  backgroundColor: isFollowing ? secondarySquareBg : primaryActionColor,
+                  borderWidth: isFollowing ? 1 : 0,
+                  borderColor: isFollowing ? secondarySquareBorder : 'transparent',
+                },
               ]}
-              onPress={handleMessagePress}
-              disabled={messageLoading}
-              activeOpacity={0.85}
+              onPress={handleToggleFollow}
+              disabled={followLoading}
+              activeOpacity={0.88}
               accessibilityRole="button"
-              accessibilityLabel={`Message ${profileUser?.display_name ?? 'user'}`}
+              accessibilityLabel={isFollowing ? SocialLabels.hooked : SocialLabels.hookUserShort}
             >
-              {messageLoading ? (
-                <ActivityIndicator size="small" color={colors.primary} />
+              {followLoading ? (
+                <ActivityIndicator size="small" color={isFollowing ? colors.primary : '#FFFFFF'} />
               ) : (
-                <Ionicons name="chatbubble-ellipses-outline" size={20} color={colors.text} />
+                <Text
+                  style={[
+                    styles.primaryPillBtnText,
+                    { color: isFollowing ? colors.text : '#FFFFFF' },
+                  ]}
+                >
+                  {isFollowing ? SocialLabels.hooked : SocialLabels.hook}
+                </Text>
               )}
             </TouchableOpacity>
-          ) : null}
 
-          <TouchableOpacity
-            style={[
-              styles.secondarySquareBtn,
-              { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
-            ]}
-            onPress={handleCopyProfileLink}
-            activeOpacity={0.85}
-            accessibilityRole="button"
-            accessibilityLabel="Copy profile link"
-          >
-            <Ionicons name="link-outline" size={20} color={colors.text} />
-          </TouchableOpacity>
-        </View>
-      ) : null}
-
-      <View style={[styles.premiumSectionWrap, { paddingHorizontal: Spacing.lg }]}>
-        {renderPremiumSection()}
-      </View>
-
-      {/* ── Tabs ── */}
-      <View
-        style={[
-          styles.tabBar,
-          {
-            paddingHorizontal: Spacing.lg,
-            borderBottomColor: isDark ? 'rgba(255,255,255,0.08)' : colors.borderLight,
-          },
-        ]}
-      >
-        {visibleTabs.map((tab) => {
-          const active = activeTab === tab;
-          return (
-            <TouchableOpacity
-              key={tab}
-              style={[
-                styles.tabItem,
-                { borderBottomColor: active ? primaryActionColor : 'transparent' },
-              ]}
-              onPress={() => setActiveTab(tab)}
-              activeOpacity={0.7}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-            >
-              <Text
+            {isFollowing ? (
+              <TouchableOpacity
                 style={[
-                  styles.tabLabel,
-                  {
-                    color: active ? colors.text : colors.textSecondary,
-                    fontWeight: active ? '700' : '500',
-                  },
+                  styles.secondarySquareBtn,
+                  { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
                 ]}
-                numberOfLines={1}
+                onPress={handleMessagePress}
+                disabled={messageLoading}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel={`Message ${profileUser?.display_name ?? 'user'}`}
               >
-                {TAB_LABELS[tab]}
-              </Text>
+                {messageLoading ? (
+                  <ActivityIndicator size="small" color={colors.primary} />
+                ) : (
+                  <Ionicons name="chatbubble-ellipses-outline" size={20} color={colors.text} />
+                )}
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity
+              style={[
+                styles.secondarySquareBtn,
+                { backgroundColor: secondarySquareBg, borderColor: secondarySquareBorder },
+              ]}
+              onPress={handleCopyProfileLink}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Copy profile link"
+            >
+              <Ionicons name="link-outline" size={20} color={colors.text} />
             </TouchableOpacity>
-          );
-        })}
-      </View>
+          </View>
+        ) : null}
+
+        <View style={[styles.premiumSectionWrap, { paddingHorizontal: Spacing.lg }]}>
+          {renderPremiumSection()}
+        </View>
+
+        {/* ── Tabs ── */}
+        <View
+          style={[
+            styles.tabBar,
+            {
+              paddingHorizontal: Spacing.lg,
+              borderBottomColor: isDark ? 'rgba(255,255,255,0.08)' : colors.borderLight,
+            },
+          ]}
+        >
+          {visibleTabs.map((tab) => {
+            const active = activeTab === tab;
+            return (
+              <TouchableOpacity
+                key={tab}
+                style={[
+                  styles.tabItem,
+                  { borderBottomColor: active ? primaryActionColor : 'transparent' },
+                ]}
+                onPress={() => setActiveTab(tab)}
+                activeOpacity={0.7}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+              >
+                <Text
+                  style={[
+                    styles.tabLabel,
+                    {
+                      color: active ? colors.text : colors.textSecondary,
+                      fontWeight: active ? '700' : '500',
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {TAB_LABELS[tab]}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
 
         {(activeTab === 'posts' || activeTab === 'saved') ? (
           <View style={{ paddingHorizontal: Spacing.lg }}>
@@ -1315,6 +1352,7 @@ export function ProfileScreen({
               colors={colors}
               isDark={isDark}
               itemNoun={activeTab === 'posts' ? 'posts' : 'collections'}
+              variant="filter"
             />
           </View>
         ) : null}
@@ -1588,6 +1626,7 @@ export function ProfileScreen({
           animationType="fade"
           statusBarTranslucent
           onRequestClose={closeProfileMenu}
+          onDismiss={runPendingMenuAction}
         >
           <View style={styles.profileMenuRoot}>
             <Pressable
@@ -1829,7 +1868,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.sm + 2,
-    marginTop: Spacing.lg,
+    marginTop: Spacing.md + 2,
   },
   primaryPillBtn: {
     flex: 1,
@@ -1926,43 +1965,58 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     marginTop: 4,
   },
+  bannerTagsSoft: {
+    fontSize: FontSize.sm,
+    fontWeight: '600',
+    opacity: 0.9,
+  },
+  bannerTagsDark: {
+    textShadowColor: 'rgba(0,0,0,0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  bannerTagsLight: {
+    textShadowColor: 'rgba(255,255,255,0.65)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
   bioSection: {
     marginTop: Spacing.sm + 2,
   },
-  tagsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  tagsInlineText: {
-    fontSize: FontSize.sm,
-    lineHeight: 18,
-    flex: 1,
+  bioBodyText: {
+    fontSize: FontSize.sm + 1,
+    lineHeight: 20,
+    fontWeight: '400',
   },
   statsCard: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     alignSelf: 'stretch',
     width: '100%',
-    marginTop: Spacing.lg,
+    marginTop: Spacing.sm + 2,
+    rowGap: 4,
   },
   statCell: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: Spacing.xs,
-    paddingHorizontal: Spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  statSeparator: {
+    fontSize: FontSize.sm,
+    fontWeight: '600',
+    marginHorizontal: Spacing.sm,
+    opacity: 0.6,
   },
   statValue: {
-    fontSize: 20,
+    fontSize: FontSize.md,
     fontWeight: '800',
-    letterSpacing: -0.3,
-    lineHeight: 24,
+    letterSpacing: -0.2,
   },
   statLabel: {
-    fontSize: 13,
+    fontSize: FontSize.sm,
     fontWeight: '500',
-    marginTop: 3,
   },
   tabBar: {
     flexDirection: 'row',

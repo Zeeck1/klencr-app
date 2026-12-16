@@ -13,14 +13,19 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../contexts/ThemeContext';
 import { AiResponseCopyWrap } from './AiResponseCopyWrap';
 import { AiResponseContent } from './AiResponseContent';
-import type { AiAnswer } from '../types/database';
+import { AiModelLogo } from './AiModelLogo';
+import type { AiAnswer, ReactionCounts } from '../types/database';
 import {
   AI_MODEL_ORDER,
   MODEL_BRAND,
+  REACTIONS,
   getAnswerModelLabel,
   getModelAccent,
   type AiModelName,
+  type ReactionType,
 } from '../types/models';
+import { fetchAiAnswerReactions, toggleAiAnswerReaction } from '../lib/api';
+import { supabase } from '../lib/supabase';
 import { Spacing, FontSize, BorderRadius } from '../constants/theme';
 import { prepareAiResponseText, resolveAiAnswerDisplay } from '../lib/decodeHtmlEntities';
 import { setSmartFeedPagerLocked } from '../lib/smartFeedPagerLock';
@@ -38,6 +43,10 @@ type SmartFeedAiResponsesProps = {
   showBottomDivider?: boolean;
   /** Embedded inside advice sheet/panel — no outer press capture. */
   embedded?: boolean;
+  /** Pre-selected AI model tab when opening directly to a model response. */
+  initialModel?: AiModelName | null;
+  /** Called when swiping right on the first AI model to return to Advices tab. */
+  onSwipeBackToAdvices?: () => void;
 };
 
 export function SmartFeedSectionDivider({ dividerId }: { dividerId: string }) {
@@ -84,11 +93,20 @@ function SmartFeedAiResponsesComponent({
   onModelSelected,
   showBottomDivider = false,
   embedded = false,
+  initialModel = null,
+  onSwipeBackToAdvices,
 }: SmartFeedAiResponsesProps) {
   const { colors, isDark } = useTheme();
   const { width: windowWidth } = useWindowDimensions();
   const isCompactPhone = windowWidth < 375;
-  const [selectedModel, setSelectedModel] = useState<AiModelName | null>(null);
+  const [selectedModel, setSelectedModel] = useState<AiModelName | null>(initialModel ?? null);
+
+  useEffect(() => {
+    setSelectedModel(initialModel ?? null);
+  }, [initialModel, postId]);
+  const [aiReactionsMap, setAiReactionsMap] = useState<
+    Record<string, { counts: ReactionCounts; userReaction: ReactionType | null }>
+  >({});
 
   const sortedAnswers = useMemo(
     () =>
@@ -96,6 +114,78 @@ function SmartFeedAiResponsesComponent({
         Boolean,
       ) as AiAnswer[],
     [answers],
+  );
+
+  useEffect(() => {
+    if (sortedAnswers.length === 0) return;
+    let cancelled = false;
+    const ids = sortedAnswers.map((a) => a.id);
+    const idSet = new Set(ids);
+    const refresh = () => {
+      fetchAiAnswerReactions(ids)
+        .then((map) => {
+          if (!cancelled) setAiReactionsMap(map);
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    };
+    refresh();
+
+    const channel = supabase
+      .channel(`ai-answer-reactions-${postId}-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'ai_answer_reactions' },
+        (payload) => {
+          const row = (payload.new ?? payload.old) as { ai_answer_id?: string } | null;
+          if (!row?.ai_answer_id || idSet.has(row.ai_answer_id)) {
+            refresh();
+          }
+        },
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, [postId, sortedAnswers]);
+
+  const handleToggleAiReaction = useCallback(
+    async (answerId: string, type: ReactionType) => {
+      const current = aiReactionsMap[answerId] ?? {
+        counts: { funny: 0, smart: 0, god: 0 },
+        userReaction: null,
+      };
+      const prevReaction = current.userReaction;
+      const wasSelected = prevReaction === type;
+      const nextReaction: ReactionType | null = wasSelected ? null : type;
+      const nextCounts: ReactionCounts = {
+        ...current.counts,
+        ...(prevReaction && prevReaction !== type
+          ? { [prevReaction]: Math.max(0, current.counts[prevReaction] - 1) }
+          : {}),
+        [type]: wasSelected
+          ? Math.max(0, current.counts[type] - 1)
+          : current.counts[type] + 1,
+      };
+
+      setAiReactionsMap((prev) => ({
+        ...prev,
+        [answerId]: { counts: nextCounts, userReaction: nextReaction },
+      }));
+
+      try {
+        await toggleAiAnswerReaction(answerId, type);
+      } catch {
+        setAiReactionsMap((prev) => ({
+          ...prev,
+          [answerId]: current,
+        }));
+      }
+    },
+    [aiReactionsMap],
   );
 
   const selectedIndex = useMemo(
@@ -225,7 +315,7 @@ function SmartFeedAiResponsesComponent({
   const panelSwipeGesture = useMemo(
     () =>
       Gesture.Pan()
-        .enabled(sortedAnswers.length > 1)
+        .enabled(sortedAnswers.length > 1 || Boolean(onSwipeBackToAdvices))
         .activeOffsetX([-10, 10])
         .failOffsetY([-14, 14])
         .onTouchesDown(() => {
@@ -233,7 +323,8 @@ function SmartFeedAiResponsesComponent({
         })
         .onUpdate((e) => {
           const goingNext = e.translationX < 0;
-          const allowed = goingNext ? canSwipeNextSV.value : canSwipePrevSV.value;
+          const canSwitchTabBack = !goingNext && !canSwipePrevSV.value && Boolean(onSwipeBackToAdvices);
+          const allowed = goingNext ? canSwipeNextSV.value : canSwipePrevSV.value || canSwitchTabBack;
           const dx = allowed ? e.translationX : e.translationX * 0.2;
           swipeTranslateX.value = dx;
           swipeOpacity.value = allowed
@@ -242,11 +333,20 @@ function SmartFeedAiResponsesComponent({
         })
         .onEnd((e) => {
           const goingNext = e.translationX < 0;
+          const canSwitchTabBack = !goingNext && !canSwipePrevSV.value && Boolean(onSwipeBackToAdvices);
           const allowed = goingNext ? canSwipeNextSV.value : canSwipePrevSV.value;
-          const triggered =
-            allowed &&
-            (Math.abs(e.translationX) > 40 ||
-              (Math.abs(e.translationX) > 16 && Math.abs(e.velocityX) > 360));
+          const swipeDistTriggered =
+            Math.abs(e.translationX) > 40 ||
+            (Math.abs(e.translationX) > 16 && Math.abs(e.velocityX) > 360);
+
+          if (canSwitchTabBack && swipeDistTriggered && onSwipeBackToAdvices) {
+            swipeTranslateX.value = withTiming(0, { duration: 100 });
+            swipeOpacity.value = withTiming(1, { duration: 100 });
+            runOnJS(onSwipeBackToAdvices)();
+            return;
+          }
+
+          const triggered = allowed && swipeDistTriggered;
 
           if (triggered) {
             const delta: 1 | -1 = goingNext ? 1 : -1;
@@ -279,6 +379,7 @@ function SmartFeedAiResponsesComponent({
       canSwipeNextSV,
       canSwipePrevSV,
       lockOuterPager,
+      onSwipeBackToAdvices,
       sortedAnswers.length,
       stepModelByDelta,
       swipeOpacity,
@@ -326,6 +427,53 @@ function SmartFeedAiResponsesComponent({
         panelAnimatedStyle,
       ];
 
+      const answerReactionState = aiReactionsMap[answer.id] ?? {
+        counts: { funny: 0, smart: 0, god: 0 },
+        userReaction: null,
+      };
+
+      const headerReactions = (
+        <View style={styles.aiReactRow}>
+          {REACTIONS.map((r) => {
+            const selected = answerReactionState.userReaction === r.type;
+            const count = answerReactionState.counts[r.type] ?? 0;
+            const rAccent =
+              r.type === 'funny' ? colors.funny : r.type === 'smart' ? colors.smart : colors.god;
+            return (
+              <TouchableOpacity
+                key={r.type}
+                onPress={() => void handleToggleAiReaction(answer.id, r.type)}
+                activeOpacity={0.75}
+                hitSlop={{ top: 5, bottom: 5, left: 3, right: 3 }}
+                style={[
+                  styles.aiReactBtn,
+                  {
+                    backgroundColor: selected
+                      ? rAccent + (isDark ? '2E' : '1E')
+                      : isDark
+                        ? 'rgba(255,255,255,0.06)'
+                        : colors.surface,
+                    borderColor: selected ? rAccent : colors.borderLight,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={`React ${r.label} to ${getAnswerModelLabel(answer.model_name)}`}
+              >
+                <Text style={styles.aiReactEmoji}>{r.emoji}</Text>
+                <Text
+                  style={[
+                    styles.aiReactCount,
+                    { color: selected ? rAccent : colors.textSecondary },
+                  ]}
+                >
+                  {count}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      );
+
       const headerRow = (
         <View
           style={[
@@ -341,9 +489,12 @@ function SmartFeedAiResponsesComponent({
               {getAnswerModelLabel(answer.model_name)}
             </Text>
           </View>
-          {options?.pressable ? (
-            <Ionicons name="chevron-up" size={16} color={colors.textTertiary} />
-          ) : null}
+          <View style={styles.panelHeaderRight}>
+            {headerReactions}
+            {options?.pressable ? (
+              <Ionicons name="chevron-up" size={16} color={colors.textTertiary} />
+            ) : null}
+          </View>
         </View>
       );
 
@@ -396,8 +547,11 @@ function SmartFeedAiResponsesComponent({
       );
     },
     [
+      aiReactionsMap,
       closePanel,
       colors,
+      embedded,
+      handleToggleAiReaction,
       isCompactPhone,
       isDark,
       onPanelPressIn,
@@ -417,6 +571,9 @@ function SmartFeedAiResponsesComponent({
         {sortedAnswers.map((answer) => {
           const active = selectedModel === answer.model_name;
           const accent = getModelAccent(answer.model_name, colors);
+          const ansCounts = aiReactionsMap[answer.id]?.counts;
+          const totalReacts =
+            (ansCounts?.funny ?? 0) + (ansCounts?.smart ?? 0) + (ansCounts?.god ?? 0);
 
           return (
             <TouchableOpacity
@@ -425,46 +582,58 @@ function SmartFeedAiResponsesComponent({
               activeOpacity={0.78}
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
-              accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response`}
-              style={styles.navItemEmbedded}
+              accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response, ${totalReacts} reactions`}
+              style={[
+                styles.navItemEmbedded,
+                active && [
+                  styles.navItemEmbeddedLiquidGlass,
+                  {
+                    backgroundColor: isDark
+                      ? 'rgba(255, 255, 255, 0.14)'
+                      : 'rgba(255, 255, 255, 0.84)',
+                    borderColor: isDark
+                      ? 'rgba(255, 255, 255, 0.28)'
+                      : accent + '44',
+                    shadowColor: accent,
+                  },
+                ],
+              ]}
             >
               <View style={styles.navItemContent}>
                 <View
                   style={[
-                    styles.navDot,
-                    { backgroundColor: accent, opacity: active ? 1 : 0.45 },
-                    active ? styles.navDotActive : null,
+                    styles.navLogoWrap,
+                    {
+                      borderColor: active ? accent + '88' : 'transparent',
+                      opacity: active ? 1 : 0.78,
+                    },
                   ]}
-                />
+                >
+                  <AiModelLogo model={answer.model_name} size={22} isDark={isDark} />
+                </View>
                 <Text
                   style={[
-                    styles.navLabel,
-                    { color: active ? accent : colors.textSecondary, opacity: active ? 1 : 0.72 },
-                    active && styles.navLabelActive,
+                    styles.navReactCount,
+                    { color: active ? accent : colors.textSecondary },
                   ]}
                   numberOfLines={1}
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.72}
                 >
-                  {MODEL_BRAND[answer.model_name]}
+                  {totalReacts}
                 </Text>
               </View>
-              <View
-                style={[
-                  styles.navIndicatorEmbedded,
-                  { backgroundColor: active ? accent : 'transparent' },
-                ]}
-              />
             </TouchableOpacity>
           );
         })}
       </View>
     </View>
   ) : (
-    <View style={styles.pillRow}>
+    <View style={[styles.pillRow, isCompactPhone && styles.pillRowCompact]}>
       {sortedAnswers.map((answer) => {
         const active = selectedModel === answer.model_name;
         const accent = getModelAccent(answer.model_name, colors);
+        const ansCounts = aiReactionsMap[answer.id]?.counts;
+        const totalReacts =
+          (ansCounts?.funny ?? 0) + (ansCounts?.smart ?? 0) + (ansCounts?.god ?? 0);
 
         return (
           <TouchableOpacity
@@ -473,40 +642,45 @@ function SmartFeedAiResponsesComponent({
             activeOpacity={0.8}
             accessibilityRole="tab"
             accessibilityState={{ selected: active }}
-            accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response`}
+            accessibilityLabel={`${MODEL_BRAND[answer.model_name]} response, ${totalReacts} reactions`}
             style={[
               styles.pillChip,
-              {
-                backgroundColor: active
-                  ? accent + (isDark ? '26' : '16')
-                  : idleChipBackground,
-                borderColor: active ? accent + (isDark ? '58' : '44') : 'transparent',
-              },
+              isCompactPhone && styles.pillChipCompact,
+              active
+                ? [
+                    styles.pillChipLiquidGlass,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(255, 255, 255, 0.14)'
+                        : 'rgba(255, 255, 255, 0.86)',
+                      borderColor: isDark
+                        ? 'rgba(255, 255, 255, 0.28)'
+                        : accent + '55',
+                      shadowColor: accent,
+                    },
+                  ]
+                : {
+                    backgroundColor: idleChipBackground,
+                    borderColor: 'transparent',
+                  },
             ]}
           >
-            <View
-              style={[
-                styles.pillDot,
-                {
-                  backgroundColor: accent,
-                  opacity: active ? 1 : 0.7,
-                },
-                active ? styles.pillDotActive : null,
-              ]}
+            <AiModelLogo
+              model={answer.model_name}
+              size={isCompactPhone ? 20 : 23}
+              isDark={isDark}
             />
             <Text
               style={[
-                styles.pillLabel,
-                {
-                  color: active ? (isDark ? colors.white : accent) : colors.textSecondary,
-                },
-                active && styles.pillLabelActive,
+                styles.pillReactCount,
+                isCompactPhone && styles.pillReactCountCompact,
+                { color: active ? accent : colors.textSecondary },
               ]}
               numberOfLines={1}
               adjustsFontSizeToFit
-              minimumFontScale={0.72}
+              minimumFontScale={0.75}
             >
-              {MODEL_BRAND[answer.model_name]}
+              {totalReacts}
             </Text>
           </TouchableOpacity>
         );
@@ -577,17 +751,40 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 7,
   },
+  pillRowCompact: {
+    gap: 5,
+  },
   pillChip: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
-    paddingVertical: 9,
-    paddingHorizontal: 6,
+    paddingHorizontal: Spacing.sm,
+    paddingVertical: 6,
     borderRadius: BorderRadius.full,
     borderWidth: 1,
     minWidth: 0,
+  },
+  pillChipCompact: {
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+  },
+  pillChipLiquidGlass: {
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.22,
+    shadowRadius: 10,
+    elevation: 4,
+  },
+  pillReactCount: {
+    fontSize: FontSize.xs,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  pillReactCountCompact: {
+    fontSize: 11,
   },
   pillDot: {
     width: 6,
@@ -624,9 +821,19 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingTop: Spacing.xs + 2,
-    paddingHorizontal: 2,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    marginBottom: 4,
+    borderRadius: BorderRadius.full,
+    borderWidth: 1,
+    borderColor: 'transparent',
     minWidth: 0,
+  },
+  navItemEmbeddedLiquidGlass: {
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    elevation: 3,
   },
   navItemContent: {
     flexDirection: 'row',
@@ -661,6 +868,16 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     marginTop: 7,
   },
+  navLogoWrap: {
+    borderRadius: 999,
+    borderWidth: 1.5,
+    padding: 1.5,
+  },
+  navReactCount: {
+    fontSize: FontSize.xs,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
   panel: {
     borderRadius: BorderRadius.xl,
     borderCurve: 'continuous',
@@ -684,6 +901,12 @@ const styles = StyleSheet.create({
     gap: Spacing.xs + 3,
     flex: 1,
     minWidth: 0,
+  },
+  panelHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs + 2,
+    flexShrink: 0,
   },
   panelDotHalo: {
     width: 18,
@@ -724,6 +947,29 @@ const styles = StyleSheet.create({
   panelBodyCompact: {
     fontSize: FontSize.sm + 1,
     lineHeight: 23,
+  },
+  aiReactRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  aiReactBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: BorderRadius.full,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  aiReactEmoji: {
+    fontSize: 12,
+  },
+  aiReactCount: {
+    fontSize: 10,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
 });
 

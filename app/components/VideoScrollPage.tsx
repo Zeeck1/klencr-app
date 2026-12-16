@@ -27,9 +27,11 @@ import Reanimated, {
 import { Image } from 'expo-image';
 import { VideoView, type VideoPlayer } from 'expo-video';
 import { ResizeMode } from '../lib/expoAvCompat';
+import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
 import { BlurView } from 'expo-blur';
 
-import { fetchPostById, setPostReactionsHidden } from '../lib/api';
+import { fetchPostById, setPostReactionsHidden, fetchAiAnswerReactions } from '../lib/api';
+import { supabase } from '../lib/supabase';
 import { confirmDeleteOwnPost } from '../lib/postActions';
 import { configureVideoAudioMode } from '../lib/videoPrefetch';
 import {
@@ -50,9 +52,10 @@ import { ExpandableAiResponseText } from '../components/ExpandableAiResponseText
 import { QuestionBodyWithHashtags } from '../components/QuestionBodyWithHashtags';
 import { ExpandableTextSection } from '../components/ExpandableTextSection';
 import { SurprisedPostTab } from '../components/SurprisedPostTab';
+import { AiModelLogo } from '../components/AiModelLogo';
 import type { AiAnswer, QuestionWithAnswers } from '../types/database';
 import type { AiModelName } from '../types/models';
-import { AI_MODELS, getModelAccent } from '../types/models';
+import { AI_MODELS, MODEL_BRAND, getModelAccent } from '../types/models';
 import { FontSize, Spacing, BorderRadius } from '../constants/theme';
 import { SocialLabels } from '../constants/socialLabels';
 import { showAddedToCollectionsToast } from '../lib/collectionToast';
@@ -404,6 +407,7 @@ export function VideoScrollPage({
   isLargeTablet = false,
   onUserPress,
   onOpenComments,
+  onOpenAiResponses,
   onPostUpdated,
   onDeleted,
   onAuthorBlocked,
@@ -435,6 +439,7 @@ export function VideoScrollPage({
   isLargeTablet?: boolean;
   onUserPress: (userId: string) => void;
   onOpenComments: () => void;
+  onOpenAiResponses?: (model?: AiModelName) => void;
   onPostUpdated: (post: QuestionWithAnswers) => void;
   onDeleted?: (postId: string) => void;
   onAuthorBlocked?: (authorId: string) => void;
@@ -480,6 +485,7 @@ export function VideoScrollPage({
   const [aiRepliesVisible, setAiRepliesVisible] = useState(false);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [captionHasOverflow, setCaptionHasOverflow] = useState(false);
+  const [aiReactionTotals, setAiReactionTotals] = useState<Record<string, number>>({});
   const [isFastForwarding, setIsFastForwarding] = useState(false);
   const [videoAspect, setVideoAspect] = useState(initialAspect);
   const [playbackPositionMs, setPlaybackPositionMs] = useState(() =>
@@ -547,6 +553,8 @@ export function VideoScrollPage({
       );
     }
 
+    const collapsedCaption = caption.replace(/\n{2,}/g, '\n');
+
     return (
       <View style={styles.captionWrap}>
         <ExpandableTextSection
@@ -559,12 +567,12 @@ export function VideoScrollPage({
           linkContainerStyle={styles.expandLinkHit}
         >
           <QuestionBodyWithHashtags
-            text={caption}
+            text={collapsedCaption}
             style={styles.caption}
             numberOfLines={CAPTION_COLLAPSED_LINES}
             disableCollapsedMinHeight
             onTextLayout={(e) => {
-              if (textExceedsLineLimit(e, caption, CAPTION_COLLAPSED_LINES)) {
+              if (textExceedsLineLimit(e, collapsedCaption, CAPTION_COLLAPSED_LINES)) {
                 setCaptionHasOverflow(true);
               }
             }}
@@ -592,6 +600,46 @@ export function VideoScrollPage({
 
   const caption = videoCaption(post);
   const answers = sortedAnswers(post);
+
+  useEffect(() => {
+    const ids = answers.map((a) => a.id).filter(Boolean);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    const idSet = new Set(ids);
+    const refresh = () => {
+      fetchAiAnswerReactions(ids)
+        .then((map) => {
+          if (cancelled) return;
+          const next: Record<string, number> = {};
+          for (const id of ids) {
+            const c = map[id]?.counts;
+            next[id] = (c?.funny ?? 0) + (c?.smart ?? 0) + (c?.god ?? 0);
+          }
+          setAiReactionTotals(next);
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    };
+    refresh();
+    const channel = supabase
+      .channel(`video-ai-reactions-${post.id}-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'ai_answer_reactions' },
+        (payload) => {
+          const row = (payload.new ?? payload.old) as { ai_answer_id?: string } | null;
+          if (!row?.ai_answer_id || idSet.has(row.ai_answer_id)) {
+            refresh();
+          }
+        },
+      )
+      .subscribe();
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, [answers, post.id]);
   const [selectedModel, setSelectedModel] = useState<AiModelName>(
     () => answers[0]?.model_name ?? 'claude',
   );
@@ -777,7 +825,7 @@ export function VideoScrollPage({
     bottomPadding,
     reactionMaxWidth,
   } = overlayMetrics;
-  const adviceCount = post.comment_count;
+  const adviceCount = useLiveCommentCount(post.id, post.comment_count);
   const showAdviceBadge = adviceCount > 0;
   const { saved: userSaved, busy: saveBusy, toggle: toggleSave } = useSavePost(
     post.id,
@@ -1010,6 +1058,8 @@ export function VideoScrollPage({
   useEffect(() => {
     if (!sharedPlayer) return;
     safelyPlayer(() => {
+      const wasMuted = sharedPlayer.muted;
+      const wasPlaying = sharedPlayer.playing;
       sharedPlayer.loop = true;
       sharedPlayer.muted = false;
       sharedPlayer.preservesPitch = true;
@@ -1023,8 +1073,10 @@ export function VideoScrollPage({
         }
       }
       if (shouldPlayRef.current) {
-        void configureVideoAudioMode().catch(() => { });
-        if (!sharedPlayer.playing) sharedPlayer.play();
+        if (wasMuted || !wasPlaying) {
+          void configureVideoAudioMode().catch(() => { });
+        }
+        if (!wasPlaying) sharedPlayer.play();
       }
     });
     return () => {
@@ -1040,9 +1092,12 @@ export function VideoScrollPage({
     if (!sharedPlayer) return;
     safelyPlayer(() => {
       if (shouldPlay) {
-        void configureVideoAudioMode().catch(() => { });
+        const wasPlaying = sharedPlayer.playing;
         sharedPlayer.timeUpdateEventInterval = 0.25;
-        if (!sharedPlayer.playing) sharedPlayer.play();
+        if (!wasPlaying) {
+          void configureVideoAudioMode().catch(() => { });
+          sharedPlayer.play();
+        }
       } else {
         if (!suppressPauseOnBlur || paused) {
           sharedPlayer.pause();
@@ -1077,6 +1132,8 @@ export function VideoScrollPage({
   useEffect(() => {
     if (isActive) return;
     setIsFastForwarding(false);
+    setIsFastForwardLocked(false);
+    isFastForwardLockedRef.current = false;
     setPaused(false);
     if (!shouldMountPlayer) {
       setReady(false);
@@ -1091,26 +1148,113 @@ export function VideoScrollPage({
     }
   }, [isActive, shouldMountPlayer, applyPlaybackRate, sharedPlayer]);
 
-  const startFastForward = useCallback(() => {
-    if (videoError || !ready || !sharedPlayer || isScrubbingRef.current) return;
-    clearHideProgressControlsTimer();
-    setProgressControlsVisible(false);
-    fadeProgressBar(1);
-    setIsFastForwarding(true);
-    setPaused(false);
-    applyPlaybackRate(FAST_PLAYBACK_RATE);
-    safelyPlayer(() => {
-      if (!sharedPlayer.playing) sharedPlayer.play();
-    });
-  }, [applyPlaybackRate, clearHideProgressControlsTimer, fadeProgressBar, ready, sharedPlayer, videoError]);
+  const [isFastForwardLocked, setIsFastForwardLocked] = useState(false);
+  const [fastForwardSide, setFastForwardSide] = useState<'left' | 'right' | null>(null);
+  const isFastForwardLockedRef = useRef(false);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  const startFastForward = useCallback(
+    (side: 'left' | 'right') => {
+      if (videoError || !ready || !sharedPlayer || isScrubbingRef.current || pausedRef.current) {
+        return;
+      }
+      clearHideProgressControlsTimer();
+      setProgressControlsVisible(false);
+      fadeProgressBar(1);
+      setFastForwardSide(side);
+      setIsFastForwarding(true);
+      applyPlaybackRate(FAST_PLAYBACK_RATE);
+      safelyPlayer(() => {
+        if (!sharedPlayer.playing) sharedPlayer.play();
+      });
+    },
+    [applyPlaybackRate, clearHideProgressControlsTimer, fadeProgressBar, ready, sharedPlayer, videoError],
+  );
 
   const stopFastForward = useCallback(() => {
+    isFastForwardLockedRef.current = false;
+    setIsFastForwardLocked(false);
+    setFastForwardSide(null);
     setIsFastForwarding(false);
     applyPlaybackRate(NORMAL_PLAYBACK_RATE);
-    if (!paused) {
+    if (!pausedRef.current) {
       scheduleHideProgressControls();
     }
-  }, [applyPlaybackRate, paused, scheduleHideProgressControls]);
+  }, [applyPlaybackRate, scheduleHideProgressControls]);
+
+  const makeSpeedHoldPanResponder = useCallback(
+    (side: 'left' | 'right') => {
+      let holdTimer: ReturnType<typeof setTimeout> | null = null;
+      let holdActivated = false;
+
+      const clearTimer = () => {
+        if (holdTimer) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+      };
+
+      return PanResponder.create({
+        onStartShouldSetPanResponder: () => !isScrubbingRef.current,
+        onPanResponderGrant: () => {
+          clearTimer();
+          holdActivated = false;
+          if (pausedRef.current) return;
+          holdTimer = setTimeout(() => {
+            if (pausedRef.current) return;
+            holdActivated = true;
+            startFastForward(side);
+          }, 200);
+        },
+        onPanResponderMove: (_e, gs) => {
+          if (!holdActivated) {
+            if (Math.abs(gs.dx) > 14 || Math.abs(gs.dy) > 14) {
+              clearTimer();
+            }
+            return;
+          }
+          const swipedToCenter = side === 'right' ? gs.dx < -36 : gs.dx > 36;
+          if (swipedToCenter && !isFastForwardLockedRef.current) {
+            isFastForwardLockedRef.current = true;
+            setIsFastForwardLocked(true);
+          }
+        },
+        onPanResponderRelease: (_e, gs) => {
+          clearTimer();
+          if (holdActivated) {
+            holdActivated = false;
+            if (!isFastForwardLockedRef.current) {
+              stopFastForward();
+            }
+            return;
+          }
+          if (Math.abs(gs.dx) < 10 && Math.abs(gs.dy) < 10) {
+            handleVideoTapRef.current?.();
+          }
+        },
+        onPanResponderTerminate: () => {
+          clearTimer();
+          if (holdActivated) {
+            holdActivated = false;
+            if (!isFastForwardLockedRef.current) {
+              stopFastForward();
+            }
+          }
+        },
+      });
+    },
+    [startFastForward, stopFastForward],
+  );
+
+  const rightSpeedHoldPan = useMemo(
+    () => makeSpeedHoldPanResponder('right'),
+    [makeSpeedHoldPanResponder],
+  );
+  const leftSpeedHoldPan = useMemo(
+    () => makeSpeedHoldPanResponder('left'),
+    [makeSpeedHoldPanResponder],
+  );
 
   const seekedRef = useRef(false);
   const lastSeekMsRef = useRef(0);
@@ -1120,13 +1264,17 @@ export function VideoScrollPage({
     seekedRef.current = false;
   }, [post.id]);
 
-  // Only seek if the shared player is NOT already near initialPositionMs (e.g. cold open from Profile/Search)
+  // Only seek if the shared player is NOT already playing from the SmartFeed card handoff
   useEffect(() => {
     if (!sharedPlayer || !isActive || initialPositionMs <= 0) return;
     if (lastSeekMsRef.current === initialPositionMs) return;
     lastSeekMsRef.current = initialPositionMs;
 
     if (sharedPlayer.status === 'readyToPlay') {
+      if (keepPlayingOnUnmount && sharedPlayer.playing) {
+        seekedRef.current = true;
+        return;
+      }
       const currentMs = Math.round((sharedPlayer.currentTime ?? 0) * 1000);
       if (Math.abs(currentMs - initialPositionMs) > 600) {
         seekedRef.current = true;
@@ -1137,7 +1285,7 @@ export function VideoScrollPage({
         seekedRef.current = true;
       }
     }
-  }, [sharedPlayer, initialPositionMs, isActive]);
+  }, [sharedPlayer, initialPositionMs, isActive, keepPlayingOnUnmount]);
 
   // Native expo-video event listeners
   useEffect(() => {
@@ -1263,6 +1411,7 @@ export function VideoScrollPage({
     return () => sub.remove();
   }, [cleanFullscreen, isActive, isFocused, setCleanFullscreenMode]);
 
+  const handleVideoTapRef = useRef<(() => void) | null>(null);
   const handleVideoTap = useCallback(() => {
     if (isScrubbingRef.current) return;
     if (suppressNextVideoTapRef.current) {
@@ -1372,6 +1521,10 @@ export function VideoScrollPage({
   const videoPinchAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pinchScaleSV.value }],
   }));
+
+  useEffect(() => {
+    handleVideoTapRef.current = handleVideoTap;
+  }, [handleVideoTap]);
 
   const overlayAnimatedStyle = useAnimatedStyle(() => ({
     opacity: overlayOpacitySV.value * (controlsOpacity ? controlsOpacity.value : 1),
@@ -1826,18 +1979,14 @@ export function VideoScrollPage({
           />
         ) : null}
 
-        {post.is_surprised ? (
-          <Reanimated.View
-            style={[styles.topBadges, { top: topInset + 52 }, overlayAnimatedStyle]}
-            pointerEvents={cleanFullscreen ? 'none' : 'auto'}
-          >
-            <SurprisedPostTab noOuterMargin />
-          </Reanimated.View>
-        ) : null}
-
         <Reanimated.View
-          style={[styles.postMenuBtn, { top: topInset + Spacing.sm }, overlayAnimatedStyle]}
-          pointerEvents={cleanFullscreen || isScrubbing ? 'none' : 'auto'}
+          style={[
+            styles.postMenuBtn,
+            { top: topInset + Spacing.sm },
+            overlayAnimatedStyle,
+            isFastForwarding ? { opacity: 0 } : null,
+          ]}
+          pointerEvents={cleanFullscreen || isScrubbing || isFastForwarding ? 'none' : 'auto'}
         >
           <TouchableOpacity
             style={StyleSheet.absoluteFill}
@@ -1852,7 +2001,29 @@ export function VideoScrollPage({
           </TouchableOpacity>
         </Reanimated.View>
 
-        {!cleanFullscreen ? (
+        <>
+          <View
+            style={[
+              styles.speedHoldZoneLeft,
+              {
+                width: speedHoldEdgeWidth,
+                height: pageHeight,
+              },
+            ]}
+            pointerEvents={isScrubbing ? 'none' : 'auto'}
+            {...leftSpeedHoldPan.panHandlers}
+            accessibilityRole="button"
+            accessibilityLabel="Hold to play faster"
+          >
+            {isFastForwarding && fastForwardSide === 'left' && !isFastForwardLocked ? (
+              <View style={styles.speedHoldHintLeft} pointerEvents="none">
+                <View style={styles.speedHoldBadge}>
+                  <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
+                </View>
+              </View>
+            ) : null}
+          </View>
+
           <View
             style={[
               styles.speedHoldZone,
@@ -1862,16 +2033,11 @@ export function VideoScrollPage({
               },
             ]}
             pointerEvents={isScrubbing ? 'none' : 'auto'}
+            {...rightSpeedHoldPan.panHandlers}
+            accessibilityRole="button"
+            accessibilityLabel="Hold to play faster"
           >
-            <Pressable
-              style={StyleSheet.absoluteFill}
-              onPressIn={startFastForward}
-              onPressOut={stopFastForward}
-              accessibilityRole="button"
-              accessibilityLabel="Hold to play faster"
-              accessibilityHint="Hold this area to temporarily speed up the video"
-            />
-            {isFastForwarding ? (
+            {isFastForwarding && fastForwardSide === 'right' && !isFastForwardLocked ? (
               <View style={styles.speedHoldHint} pointerEvents="none">
                 <View style={styles.speedHoldBadge}>
                   <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
@@ -1879,11 +2045,37 @@ export function VideoScrollPage({
               </View>
             ) : null}
           </View>
+        </>
+
+        {isFastForwardLocked ? (
+          <TouchableOpacity
+            style={[styles.speedLockAlert, { top: topInset + Spacing.sm + 2 }]}
+            onPress={stopFastForward}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="2x speed locked. Tap to stop."
+          >
+            <Ionicons name="lock-closed" size={13} color="#fff" />
+            <Text style={styles.speedLockAlertText}>2x Locked · Tap to stop</Text>
+          </TouchableOpacity>
+        ) : isFastForwarding ? (
+          <View
+            style={[styles.speedLockAlert, { top: topInset + Spacing.sm + 2 }]}
+            pointerEvents="none"
+          >
+            <Ionicons name="swap-horizontal" size={13} color="#fff" />
+            <Text style={styles.speedLockAlertText}>2x · Swipe center to lock</Text>
+          </View>
         ) : null}
 
         <Reanimated.View
-          style={[styles.bottomOverlay, { width: screenWidth }, overlayAnimatedStyle]}
-          pointerEvents={cleanFullscreen ? 'none' : 'box-none'}
+          style={[
+            styles.bottomOverlay,
+            { width: screenWidth },
+            overlayAnimatedStyle,
+            isFastForwarding ? { opacity: 0 } : null,
+          ]}
+          pointerEvents={cleanFullscreen || isFastForwarding ? 'none' : 'box-none'}
         >
           <View
             style={[
@@ -1896,7 +2088,8 @@ export function VideoScrollPage({
             pointerEvents={cleanFullscreen ? 'none' : 'auto'}
           >
             <View style={styles.bottomContentStack} {...bottomSwipePan.panHandlers}>
-              <TouchableOpacity
+              <View pointerEvents="box-none">
+                <TouchableOpacity
                 style={[
                   styles.authorRow,
                   {
@@ -1962,16 +2155,15 @@ export function VideoScrollPage({
                 </View>
               </TouchableOpacity>
 
-              {renderCaption()}
+              {post.is_surprised ? (
+                <View style={styles.surprisedAboveCaption}>
+                  <SurprisedPostTab noOuterMargin />
+                </View>
+              ) : null}
 
-              <View
-                style={styles.aiBlock}
-                pointerEvents={isScrubbing ? 'none' : 'auto'}
-                onTouchStart={handleAiSectionTouchStart}
-                onTouchEnd={handleAiSectionTouchEnd}
-                onTouchCancel={handleAiSectionTouchEnd}
-              >
-                {aiBlockInner}
+              <View style={answers.length > 0 ? { paddingRight: actionSize + 14 } : undefined}>
+                {renderCaption()}
+              </View>
               </View>
 
               {progressBarEligible ? (
@@ -2022,7 +2214,10 @@ export function VideoScrollPage({
               ) : null}
 
               <View
-                style={[styles.bottomControlDock, { gap: controlDockGap }]}
+                style={[
+                  styles.bottomControlDock,
+                  { gap: controlDockGap },
+                ]}
                 pointerEvents={isScrubbing ? 'none' : 'auto'}
               >
                 <View style={[styles.reactionDock, { maxWidth: reactionMaxWidth }]}>
@@ -2095,6 +2290,55 @@ export function VideoScrollPage({
                 </View>
               </View>
             </View>
+            {answers.length > 0 ? (
+              <View
+                style={[
+                  styles.verticalAiRail,
+                  {
+                    gap: actionGroupGap,
+                    bottom:
+                      bottomPadding +
+                      actionSize +
+                      14 +
+                      (progressBarEngaged ? PROGRESS_BAR_SLOT_HEIGHT : 0),
+                    right: Spacing.md,
+                  },
+                ]}
+                pointerEvents={isScrubbing ? 'none' : 'auto'}
+              >
+                {answers.map((ans) => {
+                  const totalReacts = aiReactionTotals[ans.id] ?? 0;
+                  return (
+                    <TouchableOpacity
+                      key={ans.id || ans.model_name}
+                      style={styles.bottomAction}
+                      onPress={() => (onOpenAiResponses ? onOpenAiResponses(ans.model_name) : onOpenComments())}
+                      activeOpacity={0.88}
+                      accessibilityRole="button"
+                      accessibilityLabel={`View ${MODEL_BRAND[ans.model_name]} AI response, ${totalReacts} reactions`}
+                    >
+                      <View
+                        style={[
+                          styles.bottomIconButton,
+                          {
+                            width: actionSize,
+                            height: actionSize,
+                            borderRadius: actionSize / 2,
+                          },
+                        ]}
+                      >
+                        <AiModelLogo model={ans.model_name} size={actionIconSize} isDark />
+                        <View style={styles.aiPlainCountBadge}>
+                          <Text style={styles.aiPlainCountBadgeText}>
+                            {totalReacts > 99 ? '99+' : totalReacts}
+                          </Text>
+                        </View>
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : null}
           </View>
         </Reanimated.View>
 
@@ -2322,11 +2566,68 @@ const styles = StyleSheet.create({
     right: 0,
     zIndex: 10,
   },
+  speedHoldZoneLeft: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    zIndex: 10,
+  },
   speedHoldHint: {
     ...StyleSheet.absoluteFill,
     alignItems: 'center',
     justifyContent: 'center',
     paddingLeft: Spacing.lg,
+  },
+  speedHoldHintLeft: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingRight: Spacing.lg,
+  },
+  speedLockAlert: {
+    position: 'absolute',
+    alignSelf: 'center',
+    zIndex: 35,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: 7,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(15, 23, 42, 0.82)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  speedLockAlertText: {
+    color: '#fff',
+    fontSize: FontSize.xs,
+    fontWeight: '700',
+  },
+  aiPlainCountBadge: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    minWidth: 18,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  aiPlainCountBadgeText: {
+    color: '#fff',
+    fontSize: 10,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0,0,0,0.8)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  standaloneProgressBarWrap: {
+    position: 'absolute',
+    left: Spacing.md,
+    right: Spacing.md,
+    zIndex: 25,
+    overflow: 'hidden',
+    justifyContent: 'center',
   },
   speedHoldBadge: {
     paddingHorizontal: Spacing.md,
@@ -2494,6 +2795,15 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     width: '100%',
     marginTop: Spacing.md,
+  },
+  verticalAiRail: {
+    position: 'absolute',
+    alignItems: 'center',
+    zIndex: 4,
+  },
+  surprisedAboveCaption: {
+    marginTop: 4,
+    marginBottom: 2,
   },
   reactionDock: {
     flexShrink: 1,

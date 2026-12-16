@@ -5,7 +5,7 @@ import { Spacing, FontSize, BorderRadius } from '../constants/theme';
 
 /** Folder-style tab label for posts published with Surprised! — sits above question / image. */
 export function SurprisedPostTab({ noOuterMargin }: { noOuterMargin?: boolean }) {
-  const { colors } = useTheme();
+  const { isDark } = useTheme();
   return (
     <View
       style={[styles.row, noOuterMargin ? { marginBottom: 0 } : null]}
@@ -16,12 +16,18 @@ export function SurprisedPostTab({ noOuterMargin }: { noOuterMargin?: boolean })
         style={[
           styles.tab,
           {
-            backgroundColor: colors.primary + '1A',
-            borderColor: colors.primary + '55',
+            backgroundColor: isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(15, 23, 42, 0.07)',
           },
         ]}
       >
-        <Text style={[styles.label, { color: colors.primary }]}>surprised</Text>
+        <Text
+          style={[
+            styles.label,
+            { color: isDark ? 'rgba(255, 255, 255, 0.85)' : '#52525B' },
+          ]}
+        >
+          surprised
+        </Text>
       </View>
     </View>
   );
@@ -35,11 +41,7 @@ const styles = StyleSheet.create({
   tab: {
     paddingHorizontal: Spacing.sm,
     paddingVertical: 3,
-    borderTopLeftRadius: BorderRadius.sm,
-    borderTopRightRadius: BorderRadius.sm,
-    borderBottomLeftRadius: 1,
-    borderBottomRightRadius: BorderRadius.sm,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: BorderRadius.sm,
   },
   label: {
     fontSize: FontSize.xs,

@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as VideoThumbnails from 'expo-video-thumbnails';
 import { decode } from 'base64-arraybuffer';
 import { CDN_CACHE_CONTROL_IMMUTABLE } from './cdn';
+import { cachedQuery, invalidateQueryCache, invalidateQueryCachePrefix } from './queryCache';
 import { compressForUpload, cleanupCompressedUri } from './compressMedia';
 import { moderateLocalImageUri } from './mediaModeration';
 import { sanitizeClientErrorMessage } from './aiAnswerErrors';
@@ -464,6 +465,51 @@ export async function uploadUserAvatarVideo(
   return supabase.storage.from(QUESTION_VIDEOS_BUCKET).getPublicUrl(videoPath).data.publicUrl;
 }
 
+/** Extracts a user-facing error message from a Supabase Edge Function invocation error. */
+async function extractEdgeFunctionErrorMessage(error: {
+  message?: string;
+  context?: unknown;
+}): Promise<string> {
+  let realMessage = error.message || 'Request failed. Please try again.';
+  try {
+    const ctx = error.context as
+      | {
+          clone?: () => { text?: () => Promise<string>; json?: () => Promise<any> };
+          text?: () => Promise<string>;
+          json?: () => Promise<any>;
+        }
+      | undefined;
+    if (ctx) {
+      const readable = typeof ctx.clone === 'function' ? ctx.clone() : ctx;
+      if (typeof readable.text === 'function') {
+        const rawText = (await readable.text()).trim();
+        if (rawText) {
+          try {
+            const body = JSON.parse(rawText);
+            if (typeof body?.error === 'string' && body.error.trim()) {
+              realMessage = body.error;
+            } else if (typeof body?.message === 'string' && body.message.trim()) {
+              realMessage = body.message;
+            }
+          } catch {
+            if (rawText.length <= 240 && !rawText.startsWith('<')) {
+              realMessage = rawText;
+            }
+          }
+        }
+      } else if (typeof readable.json === 'function') {
+        const body = await readable.json();
+        if (typeof body?.error === 'string' && body.error.trim()) {
+          realMessage = body.error;
+        }
+      }
+    }
+  } catch {
+    // couldn't parse — use the original message
+  }
+  return sanitizeClientErrorMessage(realMessage);
+}
+
 export async function askAi(
   questionText: string,
   imageUrl?: string | null,
@@ -519,43 +565,7 @@ export async function askAi(
   });
 
   if (error) {
-    // supabase-js attaches the fetch Response in error.context — extract the real server message
-    // without relying on `instanceof Response` (which can be false across RN fetch implementations).
-    let realMessage = error.message;
-    try {
-      const ctx = (error as { context?: unknown }).context as
-        | { clone?: () => { text?: () => Promise<string>; json?: () => Promise<any> }; text?: () => Promise<string>; json?: () => Promise<any> }
-        | undefined;
-      if (ctx) {
-        const readable = typeof ctx.clone === 'function' ? ctx.clone() : ctx;
-        if (typeof readable.text === 'function') {
-          const rawText = (await readable.text()).trim();
-          if (rawText) {
-            try {
-              const body = JSON.parse(rawText);
-              if (typeof body?.error === 'string' && body.error.trim()) {
-                realMessage = body.error;
-              } else if (typeof body?.message === 'string' && body.message.trim()) {
-                realMessage = body.message;
-              }
-            } catch {
-              // non-JSON body — keep default message unless it's short plain text
-              if (rawText.length <= 240 && !rawText.startsWith('<')) {
-                realMessage = rawText;
-              }
-            }
-          }
-        } else if (typeof readable.json === 'function') {
-          const body = await readable.json();
-          if (typeof body?.error === 'string' && body.error.trim()) {
-            realMessage = body.error;
-          }
-        }
-      }
-    } catch {
-      // couldn't parse — use the original message
-    }
-    throw new Error(sanitizeClientErrorMessage(realMessage));
+    throw new Error(await extractEdgeFunctionErrorMessage(error));
   }
 
   return data;
@@ -707,45 +717,49 @@ export async function searchPosts(searchQuery: string, limit = 25): Promise<Ques
  */
 export async function fetchLeaderboardPosts(limit = 3): Promise<QuestionWithAnswers[]> {
   const safeLimit = Math.min(Math.max(limit, 1), 50);
-  const { data: rows, error } = await supabase.rpc('get_leaderboard_public_posts', {
-    p_limit: safeLimit,
-  });
-  if (error) throw error;
-  const list = (rows ?? []) as { post_id: string; reaction_total: number }[];
-  if (list.length === 0) return [];
+  return cachedQuery(`leaderboard:${safeLimit}`, 30_000, async () => {
+    const { data: rows, error } = await supabase.rpc('get_leaderboard_public_posts', {
+      p_limit: safeLimit,
+    });
+    if (error) throw error;
+    const list = (rows ?? []) as { post_id: string; reaction_total: number }[];
+    if (list.length === 0) return [];
 
-  const ids = list.map((r) => r.post_id);
-  const fetched = await Promise.all(ids.map((id) => fetchPostById(id)));
-  const map = new Map(
-    fetched.filter(Boolean).map((p) => [(p as QuestionWithAnswers).id, p as QuestionWithAnswers]),
-  );
-  return ids.map((id) => map.get(id)).filter((x): x is QuestionWithAnswers => x != null);
+    const ids = list.map((r) => r.post_id);
+    const fetched = await Promise.all(ids.map((id) => fetchPostById(id)));
+    const map = new Map(
+      fetched.filter(Boolean).map((p) => [(p as QuestionWithAnswers).id, p as QuestionWithAnswers]),
+    );
+    return ids.map((id) => map.get(id)).filter((x): x is QuestionWithAnswers => x != null);
+  });
 }
 
 export async function fetchPostById(postId: string): Promise<QuestionWithAnswers | null> {
-  const { data: { session } } = await supabase.auth.getSession();
-  const currentUserId = session?.user?.id;
+  return cachedQuery(`post:${postId}`, 15_000, async () => {
+    const { data: { session } } = await supabase.auth.getSession();
+    const currentUserId = session?.user?.id;
 
-  const { data, error } = await supabase
-    .from('questions')
-    .select(`
-      *,
-      user:users!questions_user_id_fkey(id, display_name, avatar_url, is_premium),
-      ai_answers(*)
-    `)
-    .eq('id', postId)
-    .maybeSingle();
+    const { data, error } = await supabase
+      .from('questions')
+      .select(`
+        *,
+        user:users!questions_user_id_fkey(id, display_name, avatar_url, is_premium),
+        ai_answers(*)
+      `)
+      .eq('id', postId)
+      .maybeSingle();
 
-  if (error) throw error;
-  if (!data) return null;
+    if (error) throw error;
+    if (!data) return null;
 
-  if (currentUserId && data.user_id) {
-    const blocked = await getBlockedPeerIdsForUser(currentUserId);
-    if (blocked.has(data.user_id)) return null;
-  }
+    if (currentUserId && data.user_id) {
+      const blocked = await getBlockedPeerIdsForUser(currentUserId);
+      if (blocked.has(data.user_id)) return null;
+    }
 
-  const [enriched] = await enrichQuestionsToFeedPosts([data], currentUserId);
-  return enriched ?? null;
+    const [enriched] = await enrichQuestionsToFeedPosts([data], currentUserId);
+    return enriched ?? null;
+  });
 }
 
 export async function fetchFeed(
@@ -943,18 +957,20 @@ export async function setPostReactionsHidden(postId: string, hidden: boolean): P
 }
 
 export async function getReactionCounts(postId: string): Promise<ReactionCounts> {
-  const { data } = await supabase
-    .from('reactions')
-    .select('reaction_type')
-    .eq('post_id', postId);
+  return cachedQuery(`reaction_counts:${postId}`, 10_000, async () => {
+    const { data } = await supabase
+      .from('reactions')
+      .select('reaction_type')
+      .eq('post_id', postId);
 
-  const counts: ReactionCounts = { funny: 0, smart: 0, god: 0 };
-  data?.forEach((r: any) => {
-    if (r.reaction_type in counts) {
-      counts[r.reaction_type as keyof ReactionCounts]++;
-    }
+    const counts: ReactionCounts = { funny: 0, smart: 0, god: 0 };
+    data?.forEach((r: any) => {
+      if (r.reaction_type in counts) {
+        counts[r.reaction_type as keyof ReactionCounts]++;
+      }
+    });
+    return counts;
   });
-  return counts;
 }
 
 async function getCommentCount(postId: string): Promise<number> {
@@ -990,6 +1006,9 @@ export async function toggleReaction(
   postId: string,
   reactionType: string,
 ): Promise<void> {
+  invalidateQueryCache(`reaction_counts:${postId}`);
+  invalidateQueryCache(`post:${postId}`);
+  invalidateQueryCachePrefix('leaderboard:');
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) throw new Error('Not authenticated');
   const userId = session.user.id;
@@ -1048,6 +1067,8 @@ export async function addComment(
   commentText: string,
   options?: { parentId?: string | null },
 ): Promise<Comment> {
+  invalidateQueryCache(`comments:${postId}`);
+  invalidateQueryCache(`post:${postId}`);
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) throw new Error('Not authenticated');
 
@@ -1064,7 +1085,7 @@ export async function addComment(
       comment_text: sanitized,
       ...(parentId ? { parent_id: parentId } : {}),
     })
-    .select('*, user:users!comments_user_id_fkey(display_name, avatar_url, is_premium)')
+    .select('*, user:users!comments_user_id_fkey(id, display_name, avatar_url, is_premium)')
     .single();
 
   if (error) throw error;
@@ -1113,14 +1134,247 @@ export async function addComment(
 }
 
 export async function fetchComments(postId: string): Promise<Comment[]> {
-  const { data, error } = await supabase
-    .from('comments')
-    .select('*, user:users!comments_user_id_fkey(display_name, avatar_url, is_premium)')
-    .eq('post_id', postId)
-    .order('created_at', { ascending: true });
+  return cachedQuery(`comments:${postId}`, 8_000, async () => {
+    const { data, error } = await supabase
+      .from('comments')
+      .select('*, user:users!comments_user_id_fkey(id, display_name, avatar_url, is_premium)')
+      .eq('post_id', postId)
+      .order('created_at', { ascending: true });
 
+    if (error) throw error;
+    const rows = (data ?? []) as Comment[];
+    if (rows.length === 0) return rows;
+
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const currentUserId = session?.user?.id ?? null;
+
+    const commentIds = rows.map((c) => c.id);
+    const { data: likesData } = await supabase
+      .from('comment_likes')
+      .select('comment_id, user_id')
+      .in('comment_id', commentIds);
+
+    const { data: mentionsData } = await supabase
+      .from('advice_ai_mentions')
+      .select('comment_id, model_name, prompt_text')
+      .in('comment_id', commentIds);
+
+    const countMap = new Map<string, number>();
+    const likedSet = new Set<string>();
+    const mentionMap = new Map<
+      string,
+      { model_name: 'claude' | 'chatgpt' | 'gemini' | 'grok'; prompt_text: string }
+    >();
+
+    for (const row of (likesData ?? []) as { comment_id: string; user_id: string }[]) {
+      countMap.set(row.comment_id, (countMap.get(row.comment_id) ?? 0) + 1);
+      if (currentUserId && row.user_id === currentUserId) {
+        likedSet.add(row.comment_id);
+      }
+    }
+
+    for (const row of (mentionsData ?? []) as {
+      comment_id: string;
+      model_name: 'claude' | 'chatgpt' | 'gemini' | 'grok';
+      prompt_text: string;
+    }[]) {
+      mentionMap.set(row.comment_id, {
+        model_name: row.model_name,
+        prompt_text: row.prompt_text,
+      });
+    }
+
+    return rows.map((c) => ({
+      ...c,
+      likes_count: countMap.get(c.id) ?? 0,
+      liked_by_me: likedSet.has(c.id),
+      ai_mention: mentionMap.get(c.id) ?? null,
+    }));
+  });
+}
+
+export async function addAiMentionComment(
+  postId: string,
+  modelName: 'claude' | 'chatgpt' | 'gemini' | 'grok',
+  promptText: string,
+  options?: { parentId?: string | null; postContext?: string | null; modelTier?: 'normal' | 'latest' },
+): Promise<Comment> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not authenticated');
+
+  const cleanPrompt = sanitize(promptText).trim() || 'Give helpful advice on this post.';
+  const wordCount = cleanPrompt.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 500) {
+    throw new Error('AI mention prompts can be at most 500 words.');
+  }
+
+  const { data, error } = await supabase.functions.invoke('ask-ai', {
+    body: {
+      mode: 'advice_mention',
+      postId,
+      ...(options?.parentId ? { parentCommentId: options.parentId } : {}),
+      models: [modelName],
+      question: cleanPrompt,
+      ...(options?.postContext ? { instruction: options.postContext } : {}),
+      ...(options?.modelTier ? { modelTier: options.modelTier } : {}),
+    },
+  });
+
+  if (error) {
+    throw new Error(await extractEdgeFunctionErrorMessage(error));
+  }
+
+  const answerText =
+    data && typeof (data as { answerText?: unknown }).answerText === 'string'
+      ? (data as { answerText: string }).answerText.trim()
+      : '';
+  if (!answerText) {
+    throw new Error('AI returned an empty reply.');
+  }
+
+  const inserted = await addComment(postId, answerText, {
+    parentId: options?.parentId ?? null,
+  });
+
+  const { error: mentionError } = await supabase.from('advice_ai_mentions').insert({
+    post_id: postId,
+    comment_id: inserted.id,
+    user_id: session.user.id,
+    model_name: modelName,
+    prompt_text: cleanPrompt,
+  });
+
+  if (mentionError) {
+    console.warn('advice_ai_mentions insert:', mentionError.message);
+  }
+
+  return {
+    ...inserted,
+    ai_mention: {
+      model_name: modelName,
+      prompt_text: cleanPrompt,
+    },
+  };
+}
+
+export async function fetchAiAnswerReactions(
+  aiAnswerIds: string[],
+): Promise<Record<string, { counts: ReactionCounts; userReaction: 'funny' | 'smart' | 'god' | null }>> {
+  if (aiAnswerIds.length === 0) return {};
+  const cacheKey = `ai_reactions:${[...aiAnswerIds].sort().join(',')}`;
+  return cachedQuery(cacheKey, 15_000, async () => {
+    const result: Record<
+      string,
+      { counts: ReactionCounts; userReaction: 'funny' | 'smart' | 'god' | null }
+    > = {};
+
+    for (const id of aiAnswerIds) {
+      result[id] = { counts: { funny: 0, smart: 0, god: 0 }, userReaction: null };
+    }
+
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const currentUserId = session?.user?.id ?? null;
+
+    const { data, error } = await supabase
+      .from('ai_answer_reactions')
+      .select('ai_answer_id, user_id, reaction_type')
+      .in('ai_answer_id', aiAnswerIds);
+
+    if (error) throw error;
+
+    for (const row of (data ?? []) as {
+      ai_answer_id: string;
+      user_id: string;
+      reaction_type: string;
+    }[]) {
+      const entry = result[row.ai_answer_id];
+      const kind = normalizeReactionType(row.reaction_type);
+      if (!entry || !kind) continue;
+      entry.counts[kind] += 1;
+      if (currentUserId && row.user_id === currentUserId) {
+        entry.userReaction = kind;
+      }
+    }
+
+    return result;
+  });
+}
+
+export async function toggleAiAnswerReaction(
+  aiAnswerId: string,
+  reactionType: 'funny' | 'smart' | 'god',
+): Promise<void> {
+  invalidateQueryCachePrefix('ai_reactions:');
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not authenticated');
+  const userId = session.user.id;
+
+  const { data: existing } = await supabase
+    .from('ai_answer_reactions')
+    .select('id, reaction_type')
+    .eq('ai_answer_id', aiAnswerId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (existing) {
+    if (existing.reaction_type === reactionType) {
+      const { error } = await supabase.from('ai_answer_reactions').delete().eq('id', existing.id);
+      if (error) throw error;
+      return;
+    }
+    const { error } = await supabase
+      .from('ai_answer_reactions')
+      .update({ reaction_type: reactionType })
+      .eq('id', existing.id);
+    if (error) throw error;
+    return;
+  }
+
+  const { error } = await supabase.from('ai_answer_reactions').insert({
+    ai_answer_id: aiAnswerId,
+    user_id: userId,
+    reaction_type: reactionType,
+  });
   if (error) throw error;
-  return (data ?? []) as Comment[];
+}
+
+export async function toggleCommentLike(
+  commentId: string,
+  currentlyLiked: boolean,
+): Promise<{ liked: boolean }> {
+  invalidateQueryCachePrefix('comments:');
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not authenticated');
+
+  if (currentlyLiked) {
+    const { error } = await supabase
+      .from('comment_likes')
+      .delete()
+      .eq('comment_id', commentId)
+      .eq('user_id', session.user.id);
+    if (error) throw error;
+    return { liked: false };
+  }
+
+  const { error } = await supabase
+    .from('comment_likes')
+    .insert({ comment_id: commentId, user_id: session.user.id });
+  if (error) {
+    // Ignore duplicate key if already liked
+    if ((error as { code?: string }).code === '23505') return { liked: true };
+    throw error;
+  }
+  return { liked: true };
 }
 
 export async function publishQuestion(
@@ -1167,6 +1421,10 @@ export async function shareStudioTurnToFeed(
 }
 
 export async function deleteQuestion(questionId: string): Promise<void> {
+  invalidateQueryCache(`post:${questionId}`);
+  invalidateQueryCache(`comments:${questionId}`);
+  invalidateQueryCache(`reaction_counts:${questionId}`);
+  invalidateQueryCachePrefix('leaderboard:');
   const { error } = await supabase
     .from('questions')
     .delete()

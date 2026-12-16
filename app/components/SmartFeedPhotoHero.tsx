@@ -11,6 +11,7 @@ import type { QuestionWithAnswers, ReactionCounts } from '../types/database';
 import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
 import { getReactionCounts } from '../lib/api';
 import { subscribePostReactionChanged } from '../lib/postActions';
+import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
 import {
   SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
   type SmartFeedPostMediaMetrics,
@@ -25,6 +26,7 @@ type SmartFeedPhotoHeroProps = {
   onToggleGrid?: () => void;
   gridActive?: boolean;
   leaderboardRank?: LeaderboardRank;
+  onViewerVisibleChange?: (visible: boolean) => void;
 };
 
 function SmartFeedPhotoHeroComponent({
@@ -36,6 +38,7 @@ function SmartFeedPhotoHeroComponent({
   onToggleGrid,
   gridActive = false,
   leaderboardRank,
+  onViewerVisibleChange,
 }: SmartFeedPhotoHeroProps) {
   const [imageViewerVisible, setImageViewerVisible] = useState(false);
   const [localReactionCounts, setLocalReactionCounts] = useState<ReactionCounts>(post.reaction_counts);
@@ -85,10 +88,17 @@ function SmartFeedPhotoHeroComponent({
     [metrics.collapseDistance, metrics.maxOuterHeight, minScale, scrollY],
   );
 
+  const closeViewer = useCallback(() => {
+    setImageViewerVisible(false);
+    onViewerVisibleChange?.(false);
+  }, [onViewerVisibleChange]);
+
   const ImageViewerHeader = useMemo(
-    () => makeImageViewerHeader(() => setImageViewerVisible(false)),
-    [],
+    () => makeImageViewerHeader(closeViewer),
+    [closeViewer],
   );
+
+  const liveCommentCount = useLiveCommentCount(post.id, post.comment_count);
 
   const ImageViewerFooter = useMemo(
     () =>
@@ -96,16 +106,21 @@ function SmartFeedPhotoHeroComponent({
         postId: post.id,
         counts: localReactionCounts,
         userReaction: localUserReaction,
+        aiAnswers: post.ai_answers,
+        adviceCount: liveCommentCount,
         onReactionChange: () => {
           void handleReactionChanged();
         },
       }),
-    [post.id, localReactionCounts, localUserReaction, handleReactionChanged],
+    [post.id, post.ai_answers, liveCommentCount, localReactionCounts, localUserReaction, handleReactionChanged],
   );
 
   const openViewer = useCallback(() => {
-    if (post.image_url) setImageViewerVisible(true);
-  }, [post.image_url]);
+    if (post.image_url) {
+      onViewerVisibleChange?.(true);
+      setImageViewerVisible(true);
+    }
+  }, [onViewerVisibleChange, post.image_url]);
 
   if (!post.image_url) return null;
 
@@ -135,7 +150,7 @@ function SmartFeedPhotoHeroComponent({
             <TouchableOpacity
               style={StyleSheet.absoluteFill}
               onPress={openViewer}
-              activeOpacity={0.96}
+              activeOpacity={1}
               accessibilityRole="button"
               accessibilityLabel="View full image"
             >
@@ -166,7 +181,7 @@ function SmartFeedPhotoHeroComponent({
       <CachedImageViewer
         visible={imageViewerVisible}
         uri={post.image_url}
-        onRequestClose={() => setImageViewerVisible(false)}
+        onRequestClose={closeViewer}
         HeaderComponent={ImageViewerHeader}
         FooterComponent={ImageViewerFooter}
       />

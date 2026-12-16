@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useLayoutEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -42,13 +42,15 @@ export function SearchScreen() {
   const insets = useSafeAreaInsets();
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');
-  const [tab, setTab] = useState<SearchTab>('users');
+  const [tab, setTab] = useState<SearchTab>('posts');
   const [users, setUsers] = useState<SearchUserRow[]>([]);
   const [posts, setPosts] = useState<QuestionWithAnswers[]>([]);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const hasAutoFocusedRef = useRef(false);
   const fromProfileNav = route.params?.fromProfileNav === true;
 
   const handleBack = useCallback(() => {
@@ -100,6 +102,14 @@ export function SearchScreen() {
       if (it === 'users' || it === 'posts') {
         setTab(it);
       }
+      if (!iq && !hasAutoFocusedRef.current) {
+        hasAutoFocusedRef.current = true;
+        const timer = setTimeout(() => {
+          searchInputRef.current?.focus();
+        }, 80);
+        return () => clearTimeout(timer);
+      }
+      hasAutoFocusedRef.current = true;
     }, [route.params?.initialQuery, route.params?.initialTab]),
   );
 
@@ -183,7 +193,7 @@ export function SearchScreen() {
           style={[styles.row, styles.postRow, { borderBottomColor: colors.borderLight }]}
           onPress={() => {
             Keyboard.dismiss();
-            openPostInApp(navigation, post);
+            openPostInApp(navigation, post, { asCard: true });
           }}
           activeOpacity={0.75}
         >
@@ -252,11 +262,13 @@ export function SearchScreen() {
       <View style={[styles.searchBar, { backgroundColor: colors.surface, borderColor: colors.borderLight }]}>
         <Ionicons name="search" size={20} color={colors.textTertiary} style={styles.searchIcon} />
         <TextInput
+          ref={searchInputRef}
           value={query}
           onChangeText={setQuery}
-          placeholder="Search users and posts…"
+          placeholder="Search posts and users…"
           placeholderTextColor={colors.textTertiary}
           style={[styles.input, { color: colors.text }]}
+          autoFocus={!route.params?.initialQuery}
           autoCapitalize="none"
           autoCorrect={false}
           returnKeyType="search"
@@ -270,7 +282,7 @@ export function SearchScreen() {
       </View>
 
       <View style={styles.segment}>
-        {(['users', 'posts'] as SearchTab[]).map((key) => {
+        {(['posts', 'users'] as SearchTab[]).map((key) => {
           const active = tab === key;
           return (
             <TouchableOpacity
@@ -404,6 +416,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     overflow: 'hidden',
     marginRight: Spacing.md,
+    flexShrink: 0,
   },
   avatarImg: {
     width: '100%',
@@ -417,15 +430,14 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 5,
     minWidth: 0,
+    paddingRight: Spacing.sm,
   },
   rowTitle: {
-    flex: 1,
     flexShrink: 1,
     fontSize: FontSize.md,
     fontWeight: '700',
-    minWidth: 0,
   },
   postMeta: {
     flex: 1,

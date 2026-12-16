@@ -4,6 +4,7 @@ import {
   Text,
   Animated,
   TouchableOpacity,
+  Pressable,
   ActivityIndicator,
   StyleSheet,
   useWindowDimensions,
@@ -23,6 +24,7 @@ import { SmartFeedSlideRow } from '../components/SmartFeedSlideRow';
 import { PostCardSkeleton } from '../components/SkeletonLoader';
 import { useFeed, type FeedMode } from '../hooks/useFeed';
 import { useLeaderboardRanks } from '../hooks/useLeaderboardRanks';
+import { SocialLabels } from '../constants/socialLabels';
 import { useTheme } from '../contexts/ThemeContext';
 import { subscribePostAuthorBlocked, subscribePostDeleted } from '../lib/postActions';
 import { prefetchPostThumbnailsBatch } from '../lib/videoPrefetch';
@@ -68,6 +70,7 @@ import {
   markSmartFeedSwipeHintSeen,
 } from '../lib/smartFeedOnboardingStorage';
 import { useAuth } from '../contexts/AuthContext';
+import { useSmartFeedPreferences } from '../contexts/SmartFeedPreferencesContext';
 import { Image } from 'expo-image';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../navigation/types';
@@ -148,18 +151,41 @@ export function SmartFeedHeaderTitle() {
   );
 }
 
+/** Deterministic 32-bit mix so All-in-One feed order stays random per session/refresh without jumping on updates. */
+function stableShuffleKey(id: string, seed: number): number {
+  let h = 2166136261 ^ seed;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  return h >>> 0;
+}
+
 function SmartFeedTypeHeader({
   activeType,
+  allInOneFeed,
   onSelectType,
-  onRefreshActiveType,
+  feedMode,
+  onSelectFeedMode,
+  filterMenuOpen,
+  onToggleFilterMenu,
+  onCloseFilterMenu,
   topInset,
   user,
   onOpenDrawer,
   onOpenSearch,
 }: {
   activeType: SmartFeedPostType;
+  allInOneFeed: boolean;
   onSelectType: (type: SmartFeedPostType) => void;
-  onRefreshActiveType: () => void;
+  feedMode: FeedMode;
+  onSelectFeedMode: (mode: FeedMode) => void;
+  filterMenuOpen: boolean;
+  onToggleFilterMenu: () => void;
+  onCloseFilterMenu: () => void;
   topInset: number;
   user: ReturnType<typeof useAuth>['user'];
   onOpenDrawer: () => void;
@@ -167,28 +193,18 @@ function SmartFeedTypeHeader({
 }) {
   const { colors, isDark } = useTheme();
   const initial = (user?.display_name ?? 'U')[0]?.toUpperCase() ?? 'U';
-  const lastSegmentTapRef = useRef<{ type: SmartFeedPostType; at: number } | null>(null);
 
   const handleSegmentPress = useCallback(
     (type: SmartFeedPostType) => {
-      const now = Date.now();
-
       if (type !== activeType) {
-        lastSegmentTapRef.current = null;
+        onCloseFilterMenu();
         onSelectType(type);
         return;
       }
 
-      const last = lastSegmentTapRef.current;
-      if (last?.type === type && now - last.at < SEGMENT_DOUBLE_TAP_MS) {
-        lastSegmentTapRef.current = null;
-        onRefreshActiveType();
-        return;
-      }
-
-      lastSegmentTapRef.current = { type, at: now };
+      onToggleFilterMenu();
     },
-    [activeType, onSelectType, onRefreshActiveType],
+    [activeType, onCloseFilterMenu, onSelectType, onToggleFilterMenu],
   );
 
   return (
@@ -241,46 +257,101 @@ function SmartFeedTypeHeader({
               style={styles.segmentBlur}
             >
               <View style={styles.segmentTrack}>
-                {SMART_FEED_POST_TYPES.map((type) => {
-                  const active = activeType === type;
-                  return (
-                    <TouchableOpacity
-                      key={type}
-                      onPress={() => handleSegmentPress(type)}
-                      style={[
-                        styles.segmentItem,
-                        active && [
-                          styles.segmentItemActive,
-                          {
-                            backgroundColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.82)',
-                            borderColor: isDark ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.95)',
-                            shadowColor: isDark ? '#000' : 'rgba(0,0,0,0.08)',
-                          },
-                        ],
-                      ]}
-                      activeOpacity={0.88}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: active }}
-                      accessibilityLabel={SMART_FEED_POST_TYPE_LABEL[type]}
-                      accessibilityHint={
-                        active
-                          ? 'Double tap to refresh this feed'
-                          : `Show ${SMART_FEED_POST_TYPE_LABEL[type]} posts`
-                      }
-                    >
+                {allInOneFeed ? (
+                  <TouchableOpacity
+                    onPress={onToggleFilterMenu}
+                    style={[
+                      styles.segmentItem,
+                      styles.segmentItemActive,
+                      {
+                        paddingHorizontal: Spacing.md,
+                        backgroundColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.82)',
+                        borderColor: isDark ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.95)',
+                        shadowColor: isDark ? '#000' : 'rgba(0,0,0,0.08)',
+                      },
+                    ]}
+                    activeOpacity={0.88}
+                    accessibilityRole="button"
+                    accessibilityLabel="All in One feed filter"
+                    accessibilityHint="Tap to filter all or hooked posts"
+                  >
+                    <View style={styles.segmentItemContent}>
+                      <Ionicons
+                        name="shuffle"
+                        size={13}
+                        color={colors.primary}
+                        style={{ marginRight: 5 }}
+                      />
                       <Text
                         style={[
                           styles.segmentLabel,
-                          { color: active ? colors.primary : colors.textSecondary },
-                          active && styles.segmentLabelActive,
+                          styles.segmentLabelActive,
+                          { color: colors.primary },
                         ]}
                         numberOfLines={1}
                       >
-                        {SMART_FEED_POST_TYPE_LABEL[type]}
+                        All in One
                       </Text>
-                    </TouchableOpacity>
-                  );
-                })}
+                      <Ionicons
+                        name={filterMenuOpen ? 'chevron-up' : 'chevron-down'}
+                        size={12}
+                        color={colors.primary}
+                        style={styles.segmentChevron}
+                      />
+                    </View>
+                  </TouchableOpacity>
+                ) : (
+                  SMART_FEED_POST_TYPES.map((type) => {
+                    const active = activeType === type;
+                    return (
+                      <TouchableOpacity
+                        key={type}
+                        onPress={() => handleSegmentPress(type)}
+                        style={[
+                          styles.segmentItem,
+                          active && [
+                            styles.segmentItemActive,
+                            {
+                              backgroundColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.82)',
+                              borderColor: isDark ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.95)',
+                              shadowColor: isDark ? '#000' : 'rgba(0,0,0,0.08)',
+                            },
+                          ],
+                        ]}
+                        activeOpacity={0.88}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected: active }}
+                        accessibilityLabel={SMART_FEED_POST_TYPE_LABEL[type]}
+                        accessibilityHint={
+                          active
+                            ? 'Tap to filter all or hooked posts'
+                            : `Show ${SMART_FEED_POST_TYPE_LABEL[type]} posts`
+                        }
+                      >
+                        <View style={styles.segmentItemContent}>
+                          <Text
+                            style={[
+                              styles.segmentLabel,
+                              { color: active ? colors.primary : colors.textSecondary },
+                              active && styles.segmentLabelActive,
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {SMART_FEED_POST_TYPE_LABEL[type]}
+                          </Text>
+                          {active ? (
+                            <Ionicons
+                              name={filterMenuOpen ? 'chevron-up' : 'chevron-down'}
+                              size={12}
+                              color={colors.primary}
+                              style={styles.segmentChevron}
+                            />
+                          ) : null}
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })
+                )}
               </View>
             </BlurView>
           </View>
@@ -304,6 +375,84 @@ function SmartFeedTypeHeader({
           <Ionicons name="search" size={18} color={colors.primary} />
         </TouchableOpacity>
       </View>
+
+      {filterMenuOpen ? (
+        <View style={styles.filterDropdownWrap} pointerEvents="box-none">
+          <View
+            style={[
+              styles.filterDropdownCard,
+              {
+                borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.85)',
+                shadowColor: isDark ? '#000' : 'rgba(0,0,0,0.16)',
+              },
+            ]}
+          >
+            <BlurView
+              intensity={Platform.OS === 'ios' ? (isDark ? 64 : 76) : 52}
+              tint={isDark ? 'dark' : 'light'}
+              style={styles.filterDropdownBlur}
+            >
+              {(
+                [
+                  { mode: 'explore' as const, label: 'All', icon: 'globe-outline' as const },
+                  { mode: 'following' as const, label: SocialLabels.hooked, icon: 'people-outline' as const },
+                ] as const
+              ).map((option, idx) => {
+                const selected = feedMode === option.mode;
+                return (
+                  <React.Fragment key={option.mode}>
+                    {idx > 0 ? (
+                      <View
+                        style={[
+                          styles.filterDropdownDivider,
+                          {
+                            backgroundColor: isDark
+                              ? 'rgba(255,255,255,0.10)'
+                              : 'rgba(0,0,0,0.07)',
+                          },
+                        ]}
+                      />
+                    ) : null}
+                    <TouchableOpacity
+                      style={[
+                        styles.filterDropdownItem,
+                        selected && {
+                          backgroundColor: isDark
+                            ? 'rgba(255,255,255,0.10)'
+                            : 'rgba(0,0,0,0.04)',
+                        },
+                      ]}
+                      onPress={() => onSelectFeedMode(option.mode)}
+                      activeOpacity={0.75}
+                      accessibilityRole="menuitem"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={`Filter by ${option.label}`}
+                    >
+                      <Ionicons
+                        name={option.icon}
+                        size={16}
+                        color={selected ? colors.primary : colors.textSecondary}
+                      />
+                      <Text
+                        style={[
+                          styles.filterDropdownLabel,
+                          { color: selected ? colors.primary : colors.text },
+                          selected && styles.filterDropdownLabelActive,
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                      {selected ? (
+                        <Ionicons name="checkmark" size={16} color={colors.primary} />
+                      ) : null}
+                    </TouchableOpacity>
+                  </React.Fragment>
+                );
+              })}
+            </BlurView>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -319,6 +468,8 @@ export function SmartFeedScreen({
   const isTabFocused = useIsFocused();
   const { colors, isDark } = useTheme();
   const { user } = useAuth();
+  const { allInOneFeed } = useSmartFeedPreferences();
+  const [shuffleSeed, setShuffleSeed] = useState(() => Math.floor(Math.random() * 1_000_000));
   const insets = useSafeAreaInsets();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [activeIndex, setActiveIndex] = useState(0);
@@ -328,6 +479,8 @@ export function SmartFeedScreen({
   const [gridActive, setGridActive] = useState(false);
   const [gridPageIndex, setGridPageIndex] = useState(0);
   const [contentType, setContentType] = useState<SmartFeedPostType>('text');
+  const [feedMode, setFeedMode] = useState<FeedMode>('explore');
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   /** When set (e.g. from Search or Notifications), the feed shows only this post until the user exits or refreshes. */
   const [searchFocusPost, setSearchFocusPost] = useState<QuestionWithAnswers | null>(null);
   const [focusReturnTo, setFocusReturnTo] = useState<SmartFeedPostFocusReturnTo | null>(null);
@@ -337,25 +490,43 @@ export function SmartFeedScreen({
 
   const {
     explorePosts,
+    followingPosts,
     exploreLoading,
+    followingLoading,
     exploreRefreshing,
+    followingRefreshing,
     exploreHasMore,
+    followingHasMore,
     refresh,
     loadMore,
+    primeFollowing,
     removePost,
     removePostsByAuthor,
   } = useFeed(userId);
 
   const { rankByPostId } = useLeaderboardRanks();
-  const feedMode: FeedMode = 'explore';
-  const allPosts = explorePosts;
+  const allPosts = feedMode === 'following' ? followingPosts : explorePosts;
+  const hasMore = feedMode === 'following' ? followingHasMore : exploreHasMore;
   const posts = useMemo(() => {
     if (searchFocusPost) {
-      if (getSmartFeedPostType(searchFocusPost) !== contentType) return [];
+      if (!allInOneFeed && getSmartFeedPostType(searchFocusPost) !== contentType) return [];
       return [searchFocusPost];
     }
+    if (allInOneFeed) {
+      return [...allPosts].sort(
+        (a, b) => stableShuffleKey(a.id, shuffleSeed) - stableShuffleKey(b.id, shuffleSeed),
+      );
+    }
     return filterSmartFeedPosts(allPosts, contentType);
-  }, [allPosts, contentType, searchFocusPost]);
+  }, [allInOneFeed, allPosts, contentType, searchFocusPost, shuffleSeed]);
+
+  useEffect(() => {
+    if (allInOneFeed) {
+      setGridActive(false);
+      gridActiveRef.current = false;
+      setShuffleSeed((s) => (s + 1) | 0);
+    }
+  }, [allInOneFeed]);
   const isOwnPostDetailFocus = Boolean(
     searchFocusPost && userId && searchFocusPost.user_id === userId,
   );
@@ -365,8 +536,8 @@ export function SmartFeedScreen({
   const showFeedHeader = !isPostDetailFocus;
   const gridPages = useMemo(() => chunkSmartFeedTextPosts(posts), [posts]);
   const listData = posts;
-  const loading = exploreLoading;
-  const refreshing = exploreRefreshing;
+  const loading = feedMode === 'following' ? followingLoading : exploreLoading;
+  const refreshing = feedMode === 'following' ? followingRefreshing : exploreRefreshing;
   const slideTopInset = showFeedHeader
     ? insets.top + SMART_FEED_HEADER_BODY_HEIGHT + Spacing.xs
     : insets.top + Spacing.sm;
@@ -641,10 +812,30 @@ export function SmartFeedScreen({
   );
 
   const handleSelectContentType = useCallback((type: SmartFeedPostType) => {
+    setFilterMenuOpen(false);
     setSearchFocusPost(null);
     setFocusReturnTo(null);
     setContentType(type);
   }, []);
+
+  const handleSelectFeedMode = useCallback(
+    (nextMode: FeedMode) => {
+      setFilterMenuOpen(false);
+      setSearchFocusPost(null);
+      setFocusReturnTo(null);
+      setVideoResume(null);
+      activeIndexRef.current = 0;
+      setSmartFeedActiveSlideIndex(0);
+      setActiveIndex(0);
+      scrollX.setValue(0);
+      listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      setFeedMode(nextMode);
+      if (nextMode === 'following') {
+        void primeFollowing();
+      }
+    },
+    [primeFollowing, scrollX],
+  );
 
   // Explore feed must surface every user's posts, so we never pass the viewer id
   // (a non-null id makes fetchFeed filter to that single author's posts).
@@ -657,8 +848,11 @@ export function SmartFeedScreen({
     setActiveIndex(0);
     scrollX.setValue(0);
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    if (allInOneFeed) {
+      setShuffleSeed((s) => (s + 1) | 0);
+    }
     void refresh(null, feedMode);
-  }, [refresh, feedMode, scrollX]);
+  }, [allInOneFeed, refresh, feedMode, scrollX]);
 
   const handlePullPhaseChange = useCallback((phase: SmartFeedPullPhase) => {
     setPullPhase(phase);
@@ -715,7 +909,7 @@ export function SmartFeedScreen({
   // the entire explore feed into VirtualizedList all at once.
   useEffect(() => {
     if (searchFocusPost || loading || refreshing) return;
-    if (!exploreHasMore) return;
+    if (!hasMore) return;
     if (allPosts.length === 0) return;
     const minBuffered = gridActive
       ? (gridPageIndex + 2) * SMART_FEED_TEXT_POSTS_PER_PAGE
@@ -1021,7 +1215,14 @@ export function SmartFeedScreen({
         icon: 'videocam-outline',
       },
     };
-    const copy = emptyCopy[contentType];
+    const isHookedFilter = feedMode === 'following';
+    const copy = isHookedFilter
+      ? {
+        title: 'No hooked posts yet',
+        body: 'Posts from people you hook will appear here.',
+        icon: 'people-outline' as const,
+      }
+      : emptyCopy[contentType];
 
     if (loading || refreshing) {
       return (
@@ -1048,32 +1249,62 @@ export function SmartFeedScreen({
           </View>
           <Text style={[styles.emptyTitle, { color: colors.text }]}>{copy.title}</Text>
           <Text style={[styles.emptyBody, { color: colors.textSecondary }]}>{copy.body}</Text>
-          <TouchableOpacity
-            style={[styles.emptyCta, { backgroundColor: colors.primary }]}
-            onPress={onCreatePress}
-            activeOpacity={0.9}
-          >
-            <Ionicons name="sparkles-outline" size={18} color={colors.white} style={{ marginRight: Spacing.sm }} />
-            <Text style={[styles.emptyCtaText, { color: colors.white }]}>Ask a question</Text>
-          </TouchableOpacity>
+          {isHookedFilter ? (
+            <TouchableOpacity
+              style={[styles.emptyCta, { backgroundColor: colors.primary }]}
+              onPress={() => handleSelectFeedMode('explore')}
+              activeOpacity={0.9}
+            >
+              <Ionicons name="globe-outline" size={18} color={colors.white} style={{ marginRight: Spacing.sm }} />
+              <Text style={[styles.emptyCtaText, { color: colors.white }]}>Show all posts</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={[styles.emptyCta, { backgroundColor: colors.primary }]}
+              onPress={onCreatePress}
+              activeOpacity={0.9}
+            >
+              <Ionicons name="sparkles-outline" size={18} color={colors.white} style={{ marginRight: Spacing.sm }} />
+              <Text style={[styles.emptyCtaText, { color: colors.white }]}>Ask a question</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </SmartFeedCardPullRefreshScroll>
     );
-  }, [cardOffsetY, colors, contentType, handleRefreshActiveTab, loading, onCreatePress, refreshing, screenWidth, slideHeight]);
+  }, [cardOffsetY, colors, contentType, feedMode, handlePullPhaseChange, handleRefreshActiveTab, handleSelectFeedMode, loading, onCreatePress, refreshing, screenWidth, slideHeight]);
 
   return (
     <View style={styles.screen}>
       <SmartFeedBackdrop primary={colors.primary} primaryLight={colors.primaryLight} isDark={isDark} />
 
+      {showFeedHeader && filterMenuOpen ? (
+        <Pressable
+          style={styles.filterDismissBackdrop}
+          onPress={() => setFilterMenuOpen(false)}
+          accessibilityLabel="Close feed filter menu"
+        />
+      ) : null}
+
       {showFeedHeader ? (
         <SmartFeedTypeHeader
           activeType={contentType}
+          allInOneFeed={allInOneFeed}
           onSelectType={handleSelectContentType}
-          onRefreshActiveType={handleRefreshActiveTab}
+          feedMode={feedMode}
+          onSelectFeedMode={handleSelectFeedMode}
+          filterMenuOpen={filterMenuOpen}
+          onToggleFilterMenu={() => setFilterMenuOpen((prev) => !prev)}
+          onCloseFilterMenu={() => setFilterMenuOpen(false)}
           topInset={insets.top}
           user={user}
-          onOpenDrawer={() => setDrawerOpen(true)}
-          onOpenSearch={() => navigation.push('Search', { fromProfileNav: true })}
+          onOpenDrawer={() => {
+            setFilterMenuOpen(false);
+            setDrawerOpen(true);
+          }}
+          onOpenSearch={() => {
+            setFilterMenuOpen(false);
+            navigation.push('Search', { fromProfileNav: true });
+          }}
         />
       ) : null}
 
@@ -1139,7 +1370,7 @@ export function SmartFeedScreen({
 
       <SmartFeedVideoActiveProvider>
         <Animated.FlatList
-          key={`${feedMode}-${contentType}`}
+          key={`${feedMode}-${allInOneFeed ? 'all' : contentType}`}
           ref={listRef}
           data={listData}
           renderItem={renderSlide}
@@ -1155,11 +1386,11 @@ export function SmartFeedScreen({
           onScroll={handleScroll}
           scrollEventThrottle={16}
           onMomentumScrollEnd={handleMomentumScrollEnd}
-          extraData={`${gridActive}::${refreshing}::${contentType === 'text' ? (activeTextPostId ?? '') : ''}`}
+          extraData={gridActive}
           getItemLayout={slideGetItemLayout}
           initialNumToRender={videoListInitialRender}
-          maxToRenderPerBatch={1}
-          updateCellsBatchingPeriod={50}
+          maxToRenderPerBatch={2}
+          updateCellsBatchingPeriod={16}
           windowSize={videoListWindowSize}
           removeClippedSubviews={Platform.OS === 'android'}
           bounces={listData.length > 1 && !gridActive}
@@ -1392,6 +1623,56 @@ const styles = StyleSheet.create({
   },
   segmentLabelActive: {
     fontWeight: '800',
+  },
+  segmentItemContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  segmentChevron: {
+    marginTop: 1,
+  },
+  filterDismissBackdrop: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 4,
+  },
+  filterDropdownWrap: {
+    alignItems: 'center',
+    marginTop: Spacing.xs + 2,
+  },
+  filterDropdownCard: {
+    width: 172,
+    borderRadius: BorderRadius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.16,
+    shadowRadius: 16,
+    elevation: 8,
+  },
+  filterDropdownBlur: {
+    borderRadius: BorderRadius.lg,
+    overflow: 'hidden',
+  },
+  filterDropdownItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: Spacing.sm + 2,
+    paddingHorizontal: Spacing.md,
+    gap: Spacing.sm,
+  },
+  filterDropdownDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: Spacing.sm,
+  },
+  filterDropdownLabel: {
+    flex: 1,
+    fontSize: FontSize.sm,
+    fontWeight: '600',
+  },
+  filterDropdownLabelActive: {
+    fontWeight: '700',
   },
   headerTitleText: {
     fontSize: FontSize.lg,

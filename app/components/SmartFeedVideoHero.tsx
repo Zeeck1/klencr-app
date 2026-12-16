@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { VideoPosterImage } from './VideoPosterImage';
 import { SmartFeedMediaHeroControls } from './SmartFeedMediaHeroControls';
 import {
+  clearSmartFeedCardFirstFrame,
   emitSmartFeedCardFirstFrame,
   isSmartFeedStreamSuspended,
   setSmartFeedHeroRect,
@@ -85,10 +86,11 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
   mutedRef.current = muted;
 
   // Acquire the shared VideoPlayer synchronously on first render!
-  // Only keep playing across unmount when handing off to Full View (streamSuspended === true).
+  // Evaluate handoff state dynamically at unmount time so entering Full View never pauses the player.
   const player = useSharedVideoPlayer(videoUrl, {
     muted,
     keepPlayingOnUnmount: isActive && isSmartFeedStreamSuspended(),
+    shouldKeepPlayingOnUnmount: () => isActiveRef.current && isSmartFeedStreamSuspended(),
   });
 
   // Always keep cover visible until `<VideoView>.onFirstFrameRender` actually draws a frame on
@@ -112,6 +114,12 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
     emitSmartFeedCardFirstFrame(postId);
   }, [postId]);
 
+  useEffect(() => {
+    return () => {
+      clearSmartFeedCardFirstFrame(postId);
+    };
+  }, [postId]);
+
   // Configure card-mode player settings immediately upon attach
   useEffect(() => {
     if (!player) return;
@@ -129,9 +137,9 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
         pauseOtherSharedVideoPlayers(videoUrl, { rewind: !isSmartFeedStreamSuspended() });
         if (!mutedRef.current) void configureVideoAudioMode().catch(() => { });
         if (!player.playing) player.play();
-      } else {
+      } else if (!isSmartFeedStreamSuspended()) {
         if (player.playing) player.pause();
-        if (!isSmartFeedStreamSuspended() && !pendingResumeMsRef.current) {
+        if (!pendingResumeMsRef.current) {
           lastKnownPositionSecRef.current = 0;
           if (player.status === 'readyToPlay' && (player.currentTime ?? 0) > 0.1) {
             player.currentTime = 0;
@@ -151,7 +159,7 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
     if (!readyAndPlaying) return;
     const timer = setTimeout(() => {
       markFirstFrame();
-    }, 220);
+    }, 80);
     return () => clearTimeout(timer);
   }, [firstFrameReady, markFirstFrame, player, isActive]);
 
@@ -169,7 +177,7 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
               player.currentTime = targetSec;
             }
           });
-        } else if (!isActiveRef.current) {
+        } else if (!isActiveRef.current && !isSmartFeedStreamSuspended()) {
           safely(() => {
             if (player.playing) player.pause();
             if ((player.currentTime ?? 0) > 0.1) player.currentTime = 0;
@@ -192,7 +200,7 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
                 player.currentTime = targetSec;
               }
             });
-          } else if (!isActiveRef.current) {
+          } else if (!isActiveRef.current && !isSmartFeedStreamSuspended()) {
             safely(() => {
               if (player.playing) player.pause();
               if ((player.currentTime ?? 0) > 0.1) player.currentTime = 0;
@@ -246,20 +254,19 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
     if (!player) return;
     safely(() => {
       if (isActive) {
+        if (player.muted !== mutedRef.current) player.muted = mutedRef.current;
         pauseOtherSharedVideoPlayers(videoUrl, { rewind: !isSmartFeedStreamSuspended() });
         if (!mutedRef.current) void configureVideoAudioMode().catch(() => { });
         if (!player.playing) player.play();
-      } else {
+      } else if (!isSmartFeedStreamSuspended()) {
         player.pause();
         setRawBuffering(false);
-        if (!isSmartFeedStreamSuspended()) {
-          // Card swipe / tab leave: reset playback back to 0:00 so revisiting starts fresh.
-          pendingResumeMsRef.current = null;
-          lastKnownPositionSecRef.current = 0;
-          appliedResumeTokenRef.current = 0;
-          if (player.status === 'readyToPlay' && (player.currentTime ?? 0) > 0.05) {
-            player.currentTime = 0;
-          }
+        // Card swipe / tab leave: reset playback back to 0:00 so revisiting starts fresh.
+        pendingResumeMsRef.current = null;
+        lastKnownPositionSecRef.current = 0;
+        appliedResumeTokenRef.current = 0;
+        if (player.status === 'readyToPlay' && (player.currentTime ?? 0) > 0.05) {
+          player.currentTime = 0;
         }
       }
     });
@@ -533,16 +540,21 @@ function SmartFeedVideoHeroComponent({
           ]}
         >
           {shouldMountPlayer ? (
-            <SmartFeedCardNativePlayer
-              key={post.video_url}
-              videoUrl={post.video_url}
-              videoThumbnailUrl={post.video_thumbnail_url}
-              postId={post.id}
-              isActive={isActive}
-              muted={muted}
-              videoResume={videoResume}
-              onVideoTap={handleCardVideoTap}
-            />
+            <View
+              style={[StyleSheet.absoluteFill, inFullView ? styles.hiddenWhileFullView : null]}
+              pointerEvents={inFullView ? 'none' : 'auto'}
+            >
+              <SmartFeedCardNativePlayer
+                key={post.video_url}
+                videoUrl={post.video_url}
+                videoThumbnailUrl={post.video_thumbnail_url}
+                postId={post.id}
+                isActive={isActive}
+                muted={muted}
+                videoResume={videoResume}
+                onVideoTap={handleCardVideoTap}
+              />
+            </View>
           ) : inFullView ? null : (
             <VideoPosterImage
               videoUrl={post.video_url}
@@ -599,6 +611,9 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     backgroundColor: '#14141c',
     borderCurve: 'continuous',
+  },
+  hiddenWhileFullView: {
+    opacity: 0,
   },
   bottomOverlay: {
     position: 'absolute',

@@ -31,6 +31,7 @@ import {
   videoScrollStyles,
 } from './VideoScrollPage';
 import { SmartFeedAdvicesSheet } from './SmartFeedAdvicesSheet';
+import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
 import {
   getSmartFeedHeroRect,
   type SmartFeedHeroRect,
@@ -61,6 +62,7 @@ export type SmartFeedFullViewVideoSheetProps = {
   onOpenUserProfile: (userId: string) => void;
   onPostDeleted?: (postId: string) => void;
   onAuthorBlocked?: (authorId: string) => void;
+  initialOpenAdvices?: boolean;
 };
 
 export function SmartFeedFullViewVideoSheet({
@@ -73,6 +75,7 @@ export function SmartFeedFullViewVideoSheet({
   onOpenUserProfile,
   onPostDeleted,
   onAuthorBlocked,
+  initialOpenAdvices = false,
 }: SmartFeedFullViewVideoSheetProps) {
   const insets = useSafeAreaInsets();
   const { user } = useAuth();
@@ -80,6 +83,16 @@ export function SmartFeedFullViewVideoSheet({
 
   const [post, setPost] = useState<QuestionWithAnswers>(initialPost);
   const [advicesVisible, setAdvicesVisible] = useState(false);
+  const didInitialOpenAdvicesRef = useRef(false);
+
+  useEffect(() => {
+    if (!initialOpenAdvices || didInitialOpenAdvicesRef.current) return;
+    didInitialOpenAdvicesRef.current = true;
+    const t = setTimeout(() => {
+      setAdvicesVisible(true);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [initialOpenAdvices]);
   const [cleanFullscreen, setCleanFullscreen] = useState(false);
   const [progressScrubLocked, setProgressScrubLocked] = useState(false);
   const [textScrollLocked, setTextScrollLocked] = useState(false);
@@ -99,6 +112,7 @@ export function SmartFeedFullViewVideoSheet({
   const preFinishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postRef = useRef(post);
   postRef.current = post;
+  const liveCommentCount = useLiveCommentCount(post.id, post.comment_count ?? 0);
   const onBeforeFinishCloseRef = useRef(onBeforeFinishClose);
   onBeforeFinishCloseRef.current = onBeforeFinishClose;
   const onFinishCloseRef = useRef(onFinishClose);
@@ -123,16 +137,16 @@ export function SmartFeedFullViewVideoSheet({
         borderRadius: measuredHeroRect.borderRadius,
       };
     }
-    const cardFrame = resolveSmartFeedCardFrameLayout(screenWidth);
-    const size = Math.min(cardFrame.cardContentWidth, Math.round(screenHeight * 0.5));
+    const width = Math.round(screenWidth * 0.88);
+    const height = Math.round(pageHeight * 0.88);
     return {
-      x: Math.round((screenWidth - size) / 2),
-      y: Math.round((screenHeight - size) / 2),
-      width: size,
-      height: size,
-      borderRadius: SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
+      x: Math.round((screenWidth - width) / 2),
+      y: Math.round(pageHeight * 0.12),
+      width,
+      height,
+      borderRadius: 28,
     };
-  }, [keepPlayingOnClose, measuredHeroRect, rootOrigin.x, rootOrigin.y, screenHeight, screenWidth]);
+  }, [keepPlayingOnClose, measuredHeroRect, pageHeight, rootOrigin.x, rootOrigin.y, screenWidth]);
 
   const targetInnerScale = useMemo(() => {
     const fw = Math.max(1, videoFrameSize.frameWidth);
@@ -149,6 +163,7 @@ export function SmartFeedFullViewVideoSheet({
   const cardInnerScaleSV = useSharedValue(targetInnerScale);
   const screenWSV = useSharedValue(screenWidth);
   const screenHSV = useSharedValue(pageHeight);
+  const hasCardRectSV = useSharedValue(hasCardRect);
 
   useLayoutEffect(() => {
     cardXSV.value = targetRect.x;
@@ -159,6 +174,7 @@ export function SmartFeedFullViewVideoSheet({
     cardInnerScaleSV.value = targetInnerScale;
     screenWSV.value = screenWidth;
     screenHSV.value = pageHeight;
+    hasCardRectSV.value = hasCardRect;
   }, [
     cardXSV,
     cardYSV,
@@ -168,6 +184,8 @@ export function SmartFeedFullViewVideoSheet({
     cardInnerScaleSV,
     screenWSV,
     screenHSV,
+    hasCardRectSV,
+    hasCardRect,
     targetRect.x,
     targetRect.y,
     targetRect.width,
@@ -514,6 +532,7 @@ export function SmartFeedFullViewVideoSheet({
         width: interpolate(t, [0, 1], [startW.value, cardWSV.value]),
         height: interpolate(t, [0, 1], [startH.value, cardHSV.value]),
         borderRadius: interpolate(t, [0, 1], [startR.value, cardRSV.value]),
+        opacity: hasCardRectSV.value ? 1 : interpolate(t, [0, 0.25, 1], [1, 0.9, 0]),
       };
     }
 
@@ -536,6 +555,7 @@ export function SmartFeedFullViewVideoSheet({
       width: w,
       height: h,
       borderRadius: Math.max(bR, dragRatio * cardRSV.value),
+      opacity: hasCardRectSV.value ? 1 : interpolate(m, [0.88, 1], [0, 1]),
     };
   });
 
@@ -610,8 +630,45 @@ export function SmartFeedFullViewVideoSheet({
     [onAuthorBlocked],
   );
 
-  const openAdvices = useCallback(() => setAdvicesVisible(true), []);
+  const [advicesInitialTab, setAdvicesInitialTab] = useState<'advice' | 'ai_responses'>('advice');
+  const [advicesInitialModel, setAdvicesInitialModel] = useState<
+    import('../types/models').AiModelName | null
+  >(null);
+  const openAdvices = useCallback(() => {
+    setAdvicesInitialTab('advice');
+    setAdvicesInitialModel(null);
+    setAdvicesVisible(true);
+  }, []);
+  const openAiResponses = useCallback((model?: import('../types/models').AiModelName) => {
+    setAdvicesInitialTab('ai_responses');
+    setAdvicesInitialModel(model ?? null);
+    setAdvicesVisible(true);
+  }, []);
   const closeAdvices = useCallback(() => setAdvicesVisible(false), []);
+
+  const advicesHeight = Math.max(240, Math.round(pageHeight * 0.7));
+  const adviceSheetTranslateY = useSharedValue(advicesHeight);
+
+  useEffect(() => {
+    if (!advicesVisible) {
+      adviceSheetTranslateY.value = advicesHeight;
+    }
+  }, [advicesHeight, advicesVisible, adviceSheetTranslateY]);
+
+  const adviceTopHeight = Math.max(160, pageHeight - advicesHeight);
+  const adviceTopAvailable = Math.max(120, adviceTopHeight - insets.top - Spacing.xs);
+  const adviceSplitScale = Math.min(1, adviceTopAvailable / Math.max(1, pageHeight));
+  const adviceSplitTranslateY = insets.top + adviceTopAvailable / 2 - pageHeight / 2;
+
+  const adviceSplitAnimatedStyle = useAnimatedStyle(() => {
+    const p = 1 - Math.min(1, Math.max(0, adviceSheetTranslateY.value / advicesHeight));
+    return {
+      transform: [
+        { translateY: adviceSplitTranslateY * p },
+        { scale: 1 + (adviceSplitScale - 1) * p },
+      ],
+    };
+  });
 
   if (!post.video_url) {
     return (
@@ -647,35 +704,38 @@ export function SmartFeedFullViewVideoSheet({
             ]}
             collapsable={false}
           >
-            <VideoScrollPage
-              key={post.id}
-              post={post}
-              isActive
-              shouldMountPlayer
-              keepPlayingOnUnmount={keepPlayingOnClose}
-              suppressPauseOnBlur={false}
-              isFocused={isFocused}
-              screenWidth={layout.screenWidth}
-              videoWidth={videoWidth}
-              pageHeight={pageHeight}
-              topInset={insets.top}
-              bottomInset={insets.bottom}
-              isTablet={isTablet}
-              isLargeTablet={isLargeTablet}
-              onUserPress={onOpenUserProfile}
-              onOpenComments={openAdvices}
-              onPostUpdated={updatePost}
-              onDeleted={handleDeleted}
-              onAuthorBlocked={handleAuthorBlocked}
-              viewerUserId={user?.id}
-              onProgressScrubLockChange={setProgressScrubLocked}
-              onAiSectionTouchLockChange={setTextScrollLocked}
-              onPositionChange={handlePositionChange}
-              onCleanFullscreenChange={setCleanFullscreen}
-              initialPositionMs={initialPositionMs}
-              controlsOpacity={controlsOpacitySV}
-              onVideoFrameChange={handleVideoFrameChange}
-            />
+            <Reanimated.View style={[{ flex: 1 }, adviceSplitAnimatedStyle]} collapsable={false}>
+              <VideoScrollPage
+                key={post.id}
+                post={post}
+                isActive
+                shouldMountPlayer
+                keepPlayingOnUnmount={keepPlayingOnClose}
+                suppressPauseOnBlur={false}
+                isFocused={isFocused}
+                screenWidth={layout.screenWidth}
+                videoWidth={videoWidth}
+                pageHeight={pageHeight}
+                topInset={insets.top}
+                bottomInset={insets.bottom}
+                isTablet={isTablet}
+                isLargeTablet={isLargeTablet}
+                onUserPress={onOpenUserProfile}
+                onOpenComments={openAdvices}
+                onOpenAiResponses={openAiResponses}
+                onPostUpdated={updatePost}
+                onDeleted={handleDeleted}
+                onAuthorBlocked={handleAuthorBlocked}
+                viewerUserId={user?.id}
+                onProgressScrubLockChange={setProgressScrubLocked}
+                onAiSectionTouchLockChange={setTextScrollLocked}
+                onPositionChange={handlePositionChange}
+                onCleanFullscreenChange={setCleanFullscreen}
+                initialPositionMs={initialPositionMs}
+                controlsOpacity={controlsOpacitySV}
+                onVideoFrameChange={handleVideoFrameChange}
+              />
+            </Reanimated.View>
           </Reanimated.View>
 
           {!cleanFullscreen ? (
@@ -721,12 +781,12 @@ export function SmartFeedFullViewVideoSheet({
             onClose={closeAdvices}
             host="overlay"
             postId={post.id}
-            adviceCount={post.comment_count ?? 0}
+            adviceCount={liveCommentCount}
             aiAnswers={post.ai_answers}
-            onUserPress={(userId) => {
-              closeAdvices();
-              onOpenUserProfile(userId);
-            }}
+            initialTab={advicesInitialTab}
+            initialModel={advicesInitialModel}
+            externalTranslateY={adviceSheetTranslateY}
+            onUserPress={onOpenUserProfile}
           />
         </Reanimated.View>
       </GestureDetector>

@@ -2,6 +2,7 @@ import React, { memo, useEffect, useMemo, useState } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import { useTheme } from '../contexts/ThemeContext';
 import { SmartFeedAuthorRow } from './SmartFeedAuthorRow';
+import { SurprisedPostTab } from './SurprisedPostTab';
 import { ExpandableTextSection } from './ExpandableTextSection';
 import { QuestionBodyWithHashtags } from './QuestionBodyWithHashtags';
 import { decodeHtmlEntities, normalizeTextContent } from '../lib/decodeHtmlEntities';
@@ -68,6 +69,12 @@ function SmartFeedVideoMetaComponent({
         </View>
       ) : null}
 
+      {!hideQuestion && post.is_surprised ? (
+        <View style={styles.surprisedWrap}>
+          <SurprisedPostTab noOuterMargin />
+        </View>
+      ) : null}
+
       {!hideQuestion && showQuestion ? (
         <ExpandableTextSection
           expandable={
@@ -82,12 +89,19 @@ function SmartFeedVideoMetaComponent({
           linkStyle={{ fontSize: FontSize.sm, fontWeight: '700', color: colors.primary, marginTop: Spacing.sm }}
         >
           <QuestionBodyWithHashtags
-            text={question}
+            text={questionExpanded ? question : question.replace(/\n{2,}/g, '\n')}
             style={[styles.subtitle, { color: colors.textSecondary, marginBottom: 0 }]}
             numberOfLines={questionExpanded ? undefined : SMART_FEED_VIDEO_QUESTION_LINES}
+            disableCollapsedMinHeight
             onTextLayout={(e) => {
               if (questionExpanded) return;
-              if (textExceedsLineLimit(e, question, SMART_FEED_VIDEO_QUESTION_LINES)) {
+              if (
+                textExceedsLineLimit(
+                  e,
+                  question.replace(/\n{2,}/g, '\n'),
+                  SMART_FEED_VIDEO_QUESTION_LINES,
+                )
+              ) {
                 setQuestionHasOverflow(true);
               }
             }}
@@ -104,18 +118,21 @@ function SmartFeedVideoMetaComponent({
 
 const styles = StyleSheet.create({
   wrap: {
-    paddingTop: Spacing.sm,
-    paddingBottom: Spacing.xs,
+    paddingTop: Spacing.xs,
+    paddingBottom: 0,
   },
   wrapAuthorHidden: {
     paddingTop: 0,
   },
   titleRow: {
+    marginBottom: 2,
+  },
+  surprisedWrap: {
+    marginTop: Spacing.xs,
     marginBottom: Spacing.xs,
   },
   subtitle: {
     fontSize: FontSize.md,
-    lineHeight: 22,
     fontWeight: '500',
   },
 });

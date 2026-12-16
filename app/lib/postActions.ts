@@ -101,6 +101,28 @@ export function emitPostReactionChanged(patch: PostReactionPatch): void {
   }
 }
 
+export type PostCommentCountPatch = {
+  postId: string;
+  commentCount: number;
+};
+
+type PostCommentCountListener = (patch: PostCommentCountPatch) => void;
+const postCommentCountListeners = new Set<PostCommentCountListener>();
+
+/** Subscribe to advice/comment count updates so Smart Feed cards live-update immediately. */
+export function subscribePostCommentCountChanged(listener: PostCommentCountListener): () => void {
+  postCommentCountListeners.add(listener);
+  return () => {
+    postCommentCountListeners.delete(listener);
+  };
+}
+
+export function emitPostCommentCountChanged(patch: PostCommentCountPatch): void {
+  for (const listener of postCommentCountListeners) {
+    listener(patch);
+  }
+}
+
 /** Deep link / share URL for a post (`flip://post/{id}`). */
 export function getPostShareUrl(postId: string): string {
   return Linking.createURL(`post/${postId}`);
@@ -148,6 +170,58 @@ export async function blockPostAuthor(authorId: string): Promise<void> {
     }
   }
   emitPostAuthorBlocked(authorId);
+}
+
+export async function reportAdvice(adviceId: string, reason: PostReportReason): Promise<void> {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not authenticated');
+
+  const { error } = await supabase.from('advice_reports').insert({
+    reporter_id: session.user.id,
+    advice_id: adviceId,
+    reason,
+  });
+
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error('You already reported this advice.');
+    }
+    throw error;
+  }
+}
+
+export function promptReportAdvice(adviceId: string, onComplete?: () => void) {
+  const reasons = Object.keys(REPORT_LABELS) as PostReportReason[];
+  Alert.alert(
+    'Report advice',
+    'Why are you reporting this advice? Our team will review it.',
+    [
+      ...reasons.map((key) => ({
+        text: REPORT_LABELS[key],
+        onPress: () => {
+          void (async () => {
+            try {
+              await reportAdvice(adviceId, key);
+              Toast.show({
+                type: 'success',
+                text1: 'Report submitted',
+                text2: `Thanks for helping keep ${APP_NAME} safe.`,
+                position: 'bottom',
+              });
+            } catch (e) {
+              Alert.alert(
+                'Could not report',
+                e instanceof Error ? e.message : 'Please try again.',
+              );
+            } finally {
+              onComplete?.();
+            }
+          })();
+        },
+      })),
+      { text: 'Cancel', style: 'cancel', onPress: onComplete },
+    ],
+  );
 }
 
 export function promptReportPost(postId: string, onComplete?: () => void) {

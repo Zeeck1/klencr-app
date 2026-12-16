@@ -16,15 +16,18 @@ export function openPostInApp(
     seedPosts?: QuestionWithAnswers[];
     initialPositionMs?: number;
     returnTo?: SmartFeedPostFocusReturnTo;
+    asCard?: boolean;
+    initialOpenAdvices?: boolean;
   },
 ): void {
-  if (post.video_url) {
+  if (post.video_url && !options?.asCard) {
     // Avoid dual AVPlayers (feed card + scroll) for the same clip.
     suspendSmartFeedVideoStream();
     const params = {
       post,
       initialPositionMs: options?.initialPositionMs ?? 0,
       seedPosts: options?.seedPosts,
+      ...(options?.initialOpenAdvices ? { initialOpenAdvices: true } : {}),
     };
     if (navigationRef.isReady()) {
       navigationRef.dispatch(StackActions.push('SmartFeedVideoDetail', params));
@@ -36,7 +39,10 @@ export function openPostInApp(
     return;
   }
 
-  const params = { post };
+  const params = {
+    post,
+    ...(options?.initialOpenAdvices ? { initialOpenAdvices: true } : {}),
+  };
   if (navigationRef.isReady()) {
     navigationRef.dispatch(StackActions.push('SmartFeedPostDetail', params));
   } else if (typeof navigation.push === 'function') {

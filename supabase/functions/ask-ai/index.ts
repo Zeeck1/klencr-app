@@ -916,10 +916,62 @@ function bytesToBase64(bytes: Uint8Array): string {
  * Fetches the stored image and returns a data URL with a verified vision-safe MIME.
  * Avoids provider errors from HEIC mislabeled as JPEG or unreachable storage URLs.
  */
+function isSafePublicMediaUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      return false;
+    }
+    if (
+      /^0\./.test(host) ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+    ) {
+      return false;
+    }
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80') ||
+      host.startsWith('::ffff:')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function prepareVisionImageUrl(imageUrl: string): Promise<string> {
-  const res = await fetch(imageUrl, { redirect: 'follow' });
-  if (!res.ok) {
-    throw new Error(`Could not fetch image (${res.status})`);
+  let currentUrl = imageUrl;
+  let res: Response | null = null;
+  for (let hop = 0; hop <= 3; hop++) {
+    if (!isSafePublicMediaUrl(currentUrl)) {
+      throw new Error('Blocked unsafe media URL');
+    }
+    res = await fetch(currentUrl, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) break;
+      currentUrl = new URL(loc, currentUrl).href;
+      continue;
+    }
+    break;
+  }
+  if (!res || !res.ok) {
+    throw new Error(`Could not fetch image (${res?.status ?? 0})`);
   }
 
   const buffer = await res.arrayBuffer();
@@ -1465,6 +1517,9 @@ serve(async (req) => {
       webSearch: rawWebSearch,
       modelTier: rawModelTier,
       rewardedAdCount: rawRewardedAdCount,
+      mode: rawMode,
+      postId: rawPostId,
+      parentCommentId: rawParentCommentId,
     } = body as {
       question: string;
       imageUrl?: string | null;
@@ -1477,6 +1532,9 @@ serve(async (req) => {
       webSearch?: boolean | null;
       modelTier?: string | null;
       rewardedAdCount?: number | null;
+      mode?: string | null;
+      postId?: string | null;
+      parentCommentId?: string | null;
     };
 
     const webSearchEnabled = rawWebSearch === true;
@@ -1527,6 +1585,242 @@ serve(async (req) => {
     }
 
     const isPremium = profile?.is_premium ?? false;
+
+    if (rawMode === 'advice_mention') {
+      if (!isPremium) {
+        return new Response(
+          JSON.stringify({ error: 'Mentioning AI in Advices requires klencr Pro.' }),
+          { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+      const billableUsed = await getPremiumMonthlyBillableUsed(supabaseAdmin, user.id);
+      if (billableUsed >= PREMIUM_BILLABLE_LIMIT_USD) {
+        return new Response(
+          JSON.stringify({
+            error:
+              'Monthly Pro AI usage limit reached. AI Studio and Smart Feed AI are paused until next month.',
+            code: 'premium_ai_limit_exhausted',
+          }),
+          { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+      const oneMinuteAgoIso = new Date(Date.now() - 60_000).toISOString();
+      const { count: recentAiCalls } = await supabaseAdmin
+        .from('openrouter_usage_logs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .gte('created_at', oneMinuteAgoIso);
+      if ((recentAiCalls ?? 0) >= 12) {
+        return new Response(
+          JSON.stringify({ error: 'Too many AI requests right now. Please wait a moment.' }),
+          { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+      const targetModel = selectedModels[0] ?? 'claude';
+      const mentionPrompt = questionText || 'Give a helpful, concise advice response.';
+      const mentionWordCount = mentionPrompt.split(/\s+/).filter(Boolean).length;
+      if (mentionWordCount > 500) {
+        return new Response(
+          JSON.stringify({ error: 'AI mention prompts can be at most 500 words.' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+
+      let postContextSummary = '';
+      let hasParentReplyTarget = false;
+      let mentionVisionUrl: string | null = null;
+      let mentionHasVideo = false;
+      let mentionVideoDur: number | null = null;
+
+      if (typeof rawPostId === 'string' && rawPostId.trim().length > 0) {
+        const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
+        const supabaseUser = anonKey
+          ? createClient(SUPABASE_URL, anonKey, {
+              global: { headers: { Authorization: authHeader } },
+            })
+          : supabaseAdmin;
+
+        const { data: postRow } = await supabaseUser
+          .from('questions')
+          .select(
+            'id, question_text, image_url, video_url, video_thumbnail_url, video_duration_sec, ai_answers(model_name, answer_text)',
+          )
+          .eq('id', rawPostId.trim())
+          .maybeSingle();
+
+        if (postRow) {
+          const pText = typeof postRow.question_text === 'string' ? postRow.question_text.trim() : '';
+          mentionHasVideo = Boolean(postRow.video_url);
+          mentionVideoDur =
+            typeof postRow.video_duration_sec === 'number' ? postRow.video_duration_sec : null;
+          const mediaThumb =
+            (typeof postRow.image_url === 'string' && postRow.image_url) ||
+            (typeof postRow.video_thumbnail_url === 'string' && postRow.video_thumbnail_url) ||
+            null;
+          if (mediaThumb) {
+            try {
+              mentionVisionUrl = await prepareVisionImageUrl(mediaThumb);
+            } catch {
+              mentionVisionUrl = null;
+            }
+          }
+          const existingAnswers = Array.isArray(postRow.ai_answers)
+            ? postRow.ai_answers
+                .slice(0, 4)
+                .map((a: { model_name?: string; answer_text?: string }) =>
+                  `${a.model_name ?? 'ai'}: ${(a.answer_text ?? '').slice(0, 280)}`,
+                )
+                .join('\n')
+            : '';
+
+          const { data: adviceRows } = await supabaseUser
+            .from('comments')
+            .select(
+              'id, parent_id, comment_text, created_at, user:users!comments_user_id_fkey(display_name)',
+            )
+            .eq('post_id', rawPostId.trim())
+            .order('created_at', { ascending: false })
+            .limit(24);
+
+          const orderedAdvices = Array.isArray(adviceRows) ? [...adviceRows].reverse() : [];
+          const parentIdTrimmed =
+            typeof rawParentCommentId === 'string' && rawParentCommentId.trim().length > 0
+              ? rawParentCommentId.trim()
+              : null;
+
+          const formatAdviceLine = (row: {
+            id?: string;
+            parent_id?: string | null;
+            comment_text?: string;
+            user?: { display_name?: string | null } | Array<{ display_name?: string | null }> | null;
+          }) => {
+            const u = Array.isArray(row.user) ? row.user[0] : row.user;
+            const author = u?.display_name?.trim() || 'User';
+            const prefix = row.parent_id ? '  ↳ Reply' : '• Advice';
+            const text = (row.comment_text ?? '').trim().slice(0, 320);
+            return `${prefix} by ${author}: ${text}`;
+          };
+
+          let targetParentRow = parentIdTrimmed
+            ? orderedAdvices.find((r) => r.id === parentIdTrimmed) ?? null
+            : null;
+          if (parentIdTrimmed && !targetParentRow) {
+            const { data: directParent } = await supabaseUser
+              .from('comments')
+              .select(
+                'id, parent_id, comment_text, created_at, user:users!comments_user_id_fkey(display_name)',
+              )
+              .eq('id', parentIdTrimmed)
+              .maybeSingle();
+            if (directParent) {
+              targetParentRow = directParent;
+            }
+          }
+          hasParentReplyTarget = Boolean(targetParentRow);
+
+          const threadReplies = parentIdTrimmed
+            ? orderedAdvices.filter((r) => r.parent_id === parentIdTrimmed)
+            : [];
+          const otherAdvices = orderedAdvices
+            .filter((r) => !parentIdTrimmed || (r.id !== parentIdTrimmed && r.parent_id !== parentIdTrimmed))
+            .slice(-14)
+            .map(formatAdviceLine)
+            .join('\n');
+
+          const targetThreadBlock = targetParentRow
+            ? [
+                `PRIMARY FOCUS — Target advice you are replying to:\n${formatAdviceLine(targetParentRow)}`,
+                threadReplies.length > 0
+                  ? `Existing replies in this thread:\n${threadReplies.slice(-6).map(formatAdviceLine).join('\n')}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            : '';
+
+          const mediaNote = mentionHasVideo
+            ? `Media attached: Video${mentionVideoDur ? ` (~${Math.round(mentionVideoDur)}s)` : ''} (thumbnail/frame attached if available).`
+            : postRow.image_url
+              ? 'Media attached: Photo (image attached if available).'
+              : '';
+
+          const postDetailBlock = [
+            pText ? `Original post text: "${pText}"` : '',
+            mediaNote,
+            existingAnswers ? `Existing AI responses on this post:\n${existingAnswers}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          postContextSummary = hasParentReplyTarget
+            ? [
+                targetThreadBlock,
+                postDetailBlock ? `SECONDARY CONTEXT — Post detail:\n${postDetailBlock}` : '',
+                otherAdvices ? `Other user advices on this post:\n${otherAdvices}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            : [
+                postDetailBlock,
+                otherAdvices ? `Other user advices & replies on this post:\n${otherAdvices}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n');
+        }
+      }
+
+      const mentionInstruction = [
+        hasParentReplyTarget
+          ? 'You are replying to a specific user advice in the Advices section on behalf of a klencr Pro user who @mentioned you. Make the target advice (and its thread) your PRIMARY focus — respond directly to that advice based on the user prompt. Use the original post detail (text, attached photo or video, existing AI responses) and other advices as SECONDARY supporting context. Write a clear, helpful, concise reply directly for that thread.'
+          : 'You are replying in the Advices section of a social post on behalf of a klencr Pro user who @mentioned you. Base your reply on the user prompt, the original post (text, attached photo or video), existing AI responses, and other users’ advices/replies when relevant. Write a clear, helpful, concise advice reply directly for the thread.',
+        postContextSummary,
+        instruction ?? '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const mentionTier: ModelTier =
+        typeof rawModelTier === 'string' && rawModelTier.trim().toLowerCase() === 'latest'
+          ? 'latest'
+          : 'normal';
+
+      const mentionResult = await callOpenRouter(
+        targetModel,
+        mentionPrompt,
+        mentionVisionUrl,
+        mentionInstruction,
+        mentionHasVideo
+          ? { isVideo: true, durationSec: mentionVideoDur }
+          : undefined,
+        null,
+        mentionTier,
+        'smartfeed',
+      );
+      if (mentionResult.usageLog) {
+        const mentionPostId =
+          typeof rawPostId === 'string' && rawPostId.trim().length > 0 ? rawPostId.trim() : null;
+        await insertOpenRouterUsageLogs(
+          supabaseAdmin,
+          user.id,
+          mentionPostId,
+          'smartfeed',
+          [mentionResult.usageLog],
+        );
+      }
+      if (mentionResult.error) {
+        return new Response(
+          JSON.stringify({ error: mentionResult.error }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: mentionResult.model,
+          answerText: mentionResult.text,
+        }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      );
+    }
 
     const requestedTier = typeof rawModelTier === 'string' ? rawModelTier.trim().toLowerCase() : 'normal';
     let modelTier: ModelTier = 'normal';
@@ -1718,6 +2012,18 @@ serve(async (req) => {
               'Monthly Pro AI usage limit reached. AI Studio and Smart Feed AI are paused until next month.',
             code: 'premium_ai_limit_exhausted',
           }),
+          { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+      const oneMinuteAgoIso = new Date(Date.now() - 60_000).toISOString();
+      const { count: recentAiCalls } = await supabaseAdmin
+        .from('openrouter_usage_logs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .gte('created_at', oneMinuteAgoIso);
+      if ((recentAiCalls ?? 0) >= 12) {
+        return new Response(
+          JSON.stringify({ error: 'Too many AI requests right now. Please wait a moment.' }),
           { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
         );
       }

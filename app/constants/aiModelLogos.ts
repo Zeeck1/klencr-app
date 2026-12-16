@@ -2,10 +2,10 @@ import type { AiModelName } from '../types/models';
 
 /** Shared AI vendor marks — import via `AiModelLogo` for theme-safe rendering. */
 export const AI_MODEL_LOGO_SOURCES: Record<AiModelName, number> = {
-  claude: require('../../assets/images/Claude_logo.png'),
-  chatgpt: require('../../assets/images/ChatGPT_logo.png'),
-  gemini: require('../../assets/images/Gemini_logo.png'),
-  grok: require('../../assets/images/Grok_logo.png'),
+  claude: require('../../assets/brand-logos/claude-color.svg'),
+  chatgpt: require('../../assets/brand-logos/openai.svg'),
+  gemini: require('../../assets/brand-logos/gemini-color.svg'),
+  grok: require('../../assets/brand-logos/grok.svg'),
   klencr: require('../../assets/images/Flip-logo-nobg.png'),
 };
 

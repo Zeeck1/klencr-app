@@ -6,7 +6,7 @@ import {
   StyleSheet,
   useWindowDimensions,
 } from 'react-native';
-import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
+import { useIsFocused, useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -15,6 +15,11 @@ import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { SmartFeedCarouselItem } from '../components/SmartFeedCarouselItem';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
+import { updateSmartFeedVideoStore } from '../contexts/SmartFeedVideoActiveContext';
+import {
+  SmartFeedFullViewOverlayProvider,
+  useSmartFeedFullViewOverlay,
+} from '../contexts/SmartFeedFullViewOverlayContext';
 import { useLeaderboardRanks } from '../hooks/useLeaderboardRanks';
 import {
   computeSmartFeedCardMediaLayout,
@@ -66,11 +71,21 @@ function PostDetailBackdrop({
 }
 
 export function SmartFeedPostDetailScreen() {
+  return (
+    <SmartFeedFullViewOverlayProvider>
+      <SmartFeedPostDetailScreenInner />
+    </SmartFeedFullViewOverlayProvider>
+  );
+}
+
+function SmartFeedPostDetailScreenInner() {
   const route = useRoute<SmartFeedPostDetailRoute>();
   const navigation = useNavigation<Nav>();
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { user } = useAuth();
+  const { isFullViewOpen, openFullViewVideo } = useSmartFeedFullViewOverlay();
   const { rankByPostId } = useLeaderboardRanks();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
@@ -114,6 +129,43 @@ export function SmartFeedPostDetailScreen() {
   );
 
   const cardOffsetY = insets.top + 44 + Spacing.sm;
+
+  useEffect(() => {
+    if (!post.video_url) return;
+    if (isFocused) {
+      if (!isFullViewOpen) {
+        updateSmartFeedVideoStore({
+          activePostId: post.id,
+          playbackEnabled: true,
+          mountPostIds: [post.id],
+          streamSuspended: false,
+        });
+      }
+    } else if (!isFullViewOpen) {
+      updateSmartFeedVideoStore({
+        playbackEnabled: false,
+      });
+    }
+  }, [isFocused, isFullViewOpen, post.id, post.video_url]);
+
+  useEffect(() => {
+    if (!post.video_url) return;
+    return () => {
+      updateSmartFeedVideoStore({
+        activePostId: null,
+        playbackEnabled: false,
+        mountPostIds: [],
+        streamSuspended: false,
+      });
+    };
+  }, [post.video_url]);
+
+  const handleVideoTapId = useCallback(
+    (_postId: string, positionMs: number) => {
+      openFullViewVideo(post, positionMs);
+    },
+    [openFullViewVideo, post],
+  );
 
   const handleUserPress = useCallback(
     (uid: string) => {
@@ -176,11 +228,12 @@ export function SmartFeedPostDetailScreen() {
         refreshing={false}
         showPullHint={false}
         onPostPressId={noop}
-        onVideoTapId={noop}
+        onVideoTapId={handleVideoTapId}
         onUserPress={handleUserPress}
         onDeleted={handleGoBack}
         onAuthorBlocked={handleGoBack}
         onOpenInsights={handleOpenInsights}
+        initialOpenAdvices={Boolean(route.params.initialOpenAdvices)}
       />
     </View>
   );

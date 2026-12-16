@@ -21,7 +21,8 @@ export function SettingsScreen() {
   const { user, signOut, refreshUser } = useAuth();
   const { colors, mode, setMode } = useTheme();
   const { autoPlayVideo, setAutoPlayVideo } = useVideoAutoPlay();
-  const { swipeDownToAdvice, setSwipeDownToAdvice } = useSmartFeedPreferences();
+  const { swipeDownToAdvice, setSwipeDownToAdvice, allInOneFeed, setAllInOneFeed } =
+    useSmartFeedPreferences();
   const [premiumModalOpen, setPremiumModalOpen] = useState(false);
   const [dmPrefLoading, setDmPrefLoading] = useState(false);
   const [followListsPrefLoading, setFollowListsPrefLoading] = useState(false);
@@ -355,6 +356,46 @@ export function SettingsScreen() {
           <Switch
             value={swipeDownToAdvice}
             onValueChange={setSwipeDownToAdvice}
+            trackColor={{ false: colors.borderLight, true: colors.primary + '99' }}
+            thumbColor={colors.white}
+          />
+        </View>
+
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: BorderRadius.lg,
+            padding: Spacing.lg,
+            marginTop: Spacing.sm,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: Spacing.md,
+          }}
+        >
+          <View
+            style={{
+              width: 28,
+              height: 28,
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginRight: Spacing.xs,
+            }}
+          >
+            <Ionicons name="shuffle-outline" size={22} color={colors.primary} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={{ fontSize: FontSize.md, fontWeight: '600', color: colors.text }}>
+              All-in-One Smart Feed
+            </Text>
+            <Text style={{ fontSize: FontSize.sm, color: colors.textSecondary, marginTop: Spacing.xs, lineHeight: 20 }}>
+              {allInOneFeed
+                ? 'Text, Photo, and Videos are combined in random order in Smart Feed.'
+                : 'Off. Browse Text, Photo, and Videos in separate tabs.'}
+            </Text>
+          </View>
+          <Switch
+            value={allInOneFeed}
+            onValueChange={setAllInOneFeed}
             trackColor={{ false: colors.borderLight, true: colors.primary + '99' }}
             thumbColor={colors.white}
           />

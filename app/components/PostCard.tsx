@@ -22,6 +22,7 @@ import { ReactionBar } from './ReactionBar';
 import { ReactorStack } from './ReactorStack';
 import { useTheme } from '../contexts/ThemeContext';
 import { useVideoAutoPlay } from '../contexts/VideoAutoPlayContext';
+import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
 import type { QuestionWithAnswers, ReactionCounts } from '../types/database';
 import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
 import { AI_MODEL_ORDER } from '../types/models';
@@ -210,6 +211,7 @@ function PostCardComponent({
   const [reactionsHidden, setReactionsHidden] = useState<boolean>(!!post.reactions_hidden);
   const [menuBusy, setMenuBusy] = useState(false);
   const [localReactionCounts, setLocalReactionCounts] = useState<ReactionCounts>(post.reaction_counts);
+  const liveCommentCount = useLiveCommentCount(post.id, post.comment_count);
   const { following, followBusy, canToggleFollow, onToggleFollow } = useSmartFeedAuthorFollow(
     post,
     viewerUserId,
@@ -385,6 +387,9 @@ function PostCardComponent({
         postId: post.id,
         counts: localReactionCounts,
         userReaction: post.user_reaction,
+        aiAnswers: post.ai_answers,
+        adviceCount: liveCommentCount,
+        onUserPress,
         onReactionChange: () => {
           void (async () => {
             try {
@@ -397,7 +402,7 @@ function PostCardComponent({
           })();
         },
       }),
-    [post.id, post.user_reaction, localReactionCounts],
+    [post.id, post.ai_answers, liveCommentCount, post.user_reaction, localReactionCounts, onUserPress],
   );
 
   useEffect(() => {
@@ -768,7 +773,7 @@ function PostCardComponent({
         ) : null}
         <View style={styles.commentHint}>
           <Ionicons name="chatbubble-outline" size={17} color={colors.textTertiary} />
-          <Text style={[styles.commentCount, { color: colors.textSecondary }]}>{post.comment_count}</Text>
+          <Text style={[styles.commentCount, { color: colors.textSecondary }]}>{liveCommentCount}</Text>
         </View>
       </View>
 
@@ -803,7 +808,7 @@ function PostCardComponent({
           borderColor: isSmartSlide ? 'transparent' : colors.borderLight,
           shadowColor: colors.black,
         },
-        pressed ? { opacity: 0.88 } : null,
+        !isSmartSlide && pressed ? { opacity: 0.88 } : null,
       ]}
     >
       {isSmartSlide && !smartSlideHideMedia ? mediaBlock : null}
@@ -844,7 +849,6 @@ function PostCardComponent({
                       />
                     </TouchableOpacity>
                   ) : null}
-                  {leaderboardRank ? <LeaderboardRankPill rank={leaderboardRank} variant="badge" /> : null}
                 </View>
                 <View style={styles.smartTextHeroTopActions}>
                   <TouchableOpacity
@@ -858,6 +862,11 @@ function PostCardComponent({
                   </TouchableOpacity>
                 </View>
               </View>
+              {showSurprised ? (
+                <View style={styles.smartTextSurprisedWrap}>
+                  <SurprisedPostTab noOuterMargin />
+                </View>
+              ) : null}
               <ExpandableTextSection
                 expandable={smartQuestionExpandable}
                 expanded={questionExpanded}
@@ -893,17 +902,6 @@ function PostCardComponent({
                     onReactionChange={handleReactionChanged}
                     variant="compact"
                   />
-                  {shouldShowReactors ? (
-                    <ReactorStack
-                      postId={post.id}
-                      totalCount={reactorTotal}
-                      refreshKey={reactorRefreshKey}
-                      onUserPress={onUserPress}
-                      variant="compact"
-                      showReactionBadge
-                      style={styles.smartTextReactorStack}
-                    />
-                  ) : null}
                 </View>
                 <View style={styles.smartTextPostActionsRight}>
                   <SavePostButton
@@ -915,12 +913,31 @@ function PostCardComponent({
                     showAddedToast
                   />
                   <SmartFeedAdviceToggle
-                    adviceCount={post.comment_count}
+                    adviceCount={liveCommentCount}
                     active={advicesOpen}
                     onPress={toggleAdvices}
                   />
                 </View>
               </View>
+              {shouldShowReactors || leaderboardRank ? (
+                <View style={styles.smartTextReactorRankRow}>
+                  <View style={styles.smartTextReactorLeft}>
+                    {shouldShowReactors ? (
+                      <ReactorStack
+                        postId={post.id}
+                        totalCount={reactorTotal}
+                        refreshKey={reactorRefreshKey}
+                        onUserPress={onUserPress}
+                        variant="compact"
+                        showReactionBadge
+                      />
+                    ) : null}
+                  </View>
+                  {leaderboardRank ? (
+                    <LeaderboardRankPill rank={leaderboardRank} variant="badge" />
+                  ) : null}
+                </View>
+              ) : null}
             </View>
           ) : null}
           {smartFeedAiBlock}
@@ -946,12 +963,13 @@ function PostCardComponent({
             reactorTotal={reactorTotal}
             reactorRefreshKey={reactorRefreshKey}
             onUserPress={onUserPress}
-            adviceCount={post.comment_count}
+            adviceCount={liveCommentCount}
             advicesOpen={advicesOpen}
             onToggleAdvices={toggleAdvices}
             userSaved={!!post.user_saved}
             canSave={Boolean(viewerUserId)}
             onSavedChange={handleSavedChange}
+            leaderboardRank={leaderboardRank}
           />
           {smartFeedAiBlock}
           {onUserPress ? (
@@ -998,7 +1016,7 @@ function PostCardComponent({
             </View>
             {!isSmartSlideFeedContent ? (
               <SmartFeedAdviceToggle
-                adviceCount={post.comment_count}
+                adviceCount={liveCommentCount}
                 active={advicesOpen}
                 onPress={toggleAdvices}
               />
@@ -1079,19 +1097,10 @@ function PostCardComponent({
       </View>
       )}
 
-      {(showSurprised ||
-        (leaderboardRank &&
-          !(
-            (isSmartSlideTextOnly && leaderboardRank) ||
-            (isSmartSlidePhoto && (leaderboardRank === 1 || leaderboardRank === 2))
-          ))) ? (
+      {(showSurprised || (leaderboardRank && !isSmartSlide)) ? (
         <PostTagsRow>
           {showSurprised ? <SurprisedPostTab noOuterMargin /> : null}
-          {leaderboardRank &&
-          !(
-            (isSmartSlideTextOnly && leaderboardRank) ||
-            (isSmartSlidePhoto && (leaderboardRank === 1 || leaderboardRank === 2))
-          ) ? (
+          {leaderboardRank && !isSmartSlide ? (
             <LeaderboardRankPill rank={leaderboardRank} />
           ) : null}
         </PostTagsRow>
@@ -1137,6 +1146,7 @@ function PostCardComponent({
               ]}
               maxFontSizeMultiplier={1.1}
               numberOfLines={questionExpanded ? undefined : FEED_QUESTION_COLLAPSED_LINES}
+              disableCollapsedMinHeight={Boolean(post.video_url || post.image_url)}
               onTextLayout={(e) => {
                 if (questionExpanded) return;
                 if (textExceedsLineLimit(e, decodedQuestion, FEED_QUESTION_COLLAPSED_LINES)) {
@@ -1203,7 +1213,7 @@ function PostCardComponent({
           visible={advicesOpen}
           onClose={closeAdvices}
           postId={post.id}
-          adviceCount={post.comment_count}
+          adviceCount={liveCommentCount}
           aiAnswers={post.ai_answers}
           blockSiblingPressRef={blockCardPressRef}
           onUserPress={onUserPress}
@@ -1411,6 +1421,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
+  smartTextSurprisedWrap: {
+    marginBottom: Spacing.xs,
+  },
   smartTextGridToggle: {
     width: 28,
     height: 28,
@@ -1437,8 +1450,17 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: Spacing.sm,
   },
-  smartTextReactorStack: {
-    marginTop: Spacing.xs,
+  smartTextReactorRankRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm,
+    marginTop: Spacing.sm,
+  },
+  smartTextReactorLeft: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'flex-start',
   },
   smartTextPostActionsRight: {
     flexDirection: 'row',
