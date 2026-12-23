@@ -16,7 +16,19 @@ export type ChatStackParamList = {
 
 export type MainTabParamList = {
   SmartFeed: undefined;
-  AIStudio: undefined;
+  AIStudio:
+    | {
+        prefillImageUrl?: string;
+        prefillVideoUrl?: string;
+        prefillVideoThumbnailUrl?: string | null;
+        prefillVideoDurationSec?: number | null;
+        prefillText?: string;
+        sourceAuthorName?: string;
+        sourceAuthorAvatarUrl?: string | null;
+        sourcePost?: QuestionWithAnswers;
+        prefillNonce?: number;
+      }
+    | undefined;
   Chat: NavigatorScreenParams<ChatStackParamList> | undefined;
   Notifications: undefined;
 };

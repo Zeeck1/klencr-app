@@ -12,6 +12,7 @@ import {
 import { PostCard } from './PostCard';
 import { SmartFeedVideoHero } from './SmartFeedVideoHero';
 import { SmartFeedPhotoHero } from './SmartFeedPhotoHero';
+import { SmartFeedTextHero } from './SmartFeedTextHero';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { useTheme } from '../contexts/ThemeContext';
 import { useSmartFeedPreferences } from '../contexts/SmartFeedPreferencesContext';
@@ -19,7 +20,6 @@ import type { QuestionWithAnswers } from '../types/database';
 import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
 import {
   computeSmartFeedVideoHeroMetrics,
-  computeSmartFeedPhotoHeroMetrics,
   SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
   type SmartFeedMediaLayout,
 } from '../lib/smartFeedMediaFrame';
@@ -93,6 +93,8 @@ type SmartFeedSlideProps = {
   smartFeedTopAligned?: boolean;
   /** Optional ref wired to open the post's Advice sheet from parent gestures. */
   openAdvicesRef?: React.MutableRefObject<(() => void) | null>;
+  /** Notifies parent carousel item when reading/scrolling expanded photo caption so overscroll won't open Advice. */
+  onPhotoCaptionScrollLockChange?: (locked: boolean) => void;
 };
 
 function SmartFeedSlideComponent({
@@ -118,6 +120,7 @@ function SmartFeedSlideComponent({
   onSmartFeedExpandedChange,
   smartFeedTopAligned = false,
   openAdvicesRef: externalOpenAdvicesRef,
+  onPhotoCaptionScrollLockChange,
 }: SmartFeedSlideProps) {
   const { colors } = useTheme();
   const scrollY = useRef(new Animated.Value(0)).current;
@@ -126,6 +129,7 @@ function SmartFeedSlideComponent({
   const openAdvicesRef = externalOpenAdvicesRef ?? internalOpenAdvicesRef;
   const imageViewerOpenRef = useRef(false);
   const imageViewerCooldownUntilRef = useRef(0);
+  const photoCaptionLockedRef = useRef(false);
   const hasUserScrolledRef = useRef(false);
   const pinnedPostIdRef = useRef<string | null>(null);
   const layoutMetricsRef = useRef<
@@ -135,8 +139,9 @@ function SmartFeedSlideComponent({
   const scrollContentRef = useRef<View>(null);
   const [textContentHeight, setTextContentHeight] = useState(0);
 
+  const hasVideo = Boolean(post.video_url);
   const hasPhoto = Boolean(post.image_url && !post.video_url);
-  const hasStickyMedia = Boolean(post.video_url || hasPhoto);
+  const hasStickyMedia = false;
 
   const { swipeDownToAdvice } = useSmartFeedPreferences();
   const swipeDownToAdviceRef = useRef(swipeDownToAdvice);
@@ -149,11 +154,8 @@ function SmartFeedSlideComponent({
     if (post.video_url) {
       return computeSmartFeedVideoHeroMetrics(screenWidth, screenHeight);
     }
-    if (hasPhoto) {
-      return computeSmartFeedPhotoHeroMetrics(screenWidth, screenHeight);
-    }
     return null;
-  }, [post.video_url, hasPhoto, screenWidth, screenHeight]);
+  }, [post.video_url, screenWidth, screenHeight]);
 
   const layoutMetrics = useMemo(() => {
     if (!metrics) {
@@ -300,19 +302,28 @@ function SmartFeedSlideComponent({
         onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: () => false,
         onMoveShouldSetPanResponderCapture: (_, gs) => {
-          if (imageViewerOpenRef.current || Date.now() < imageViewerCooldownUntilRef.current) {
+          if (
+            photoCaptionLockedRef.current ||
+            imageViewerOpenRef.current ||
+            Date.now() < imageViewerCooldownUntilRef.current
+          ) {
             return false;
           }
           if (!swipeDownToAdviceRef.current) return false;
           if (gs.dy >= -SWIPE_UP_ADVICE_CAPTURE_PX) return false;
           if (Math.abs(gs.dy) <= Math.abs(gs.dx) * SWIPE_UP_ADVICE_AXIS_RATIO) return false;
+          if (hasPhoto || hasVideo || !contentSized) return true;
           if (hasStickyMedia && startedOnHeroRef.current) return true;
           return isScrollAtBottom();
         },
         onPanResponderTerminationRequest: () => false,
         onPanResponderRelease: (_, gs) => {
           startedOnHeroRef.current = false;
-          if (imageViewerOpenRef.current || Date.now() < imageViewerCooldownUntilRef.current) {
+          if (
+            photoCaptionLockedRef.current ||
+            imageViewerOpenRef.current ||
+            Date.now() < imageViewerCooldownUntilRef.current
+          ) {
             return;
           }
           if (!swipeDownToAdviceRef.current) return;
@@ -330,7 +341,15 @@ function SmartFeedSlideComponent({
           startedOnHeroRef.current = false;
         },
       }),
-    [hasStickyMedia, isScrollAtBottom, openAdvicesRef],
+    [hasPhoto, hasStickyMedia, hasVideo, isScrollAtBottom, openAdvicesRef],
+  );
+
+  const handlePhotoCaptionScrollLockChange = useCallback(
+    (locked: boolean) => {
+      photoCaptionLockedRef.current = locked;
+      onPhotoCaptionScrollLockChange?.(locked);
+    },
+    [onPhotoCaptionScrollLockChange],
   );
 
   const handlePhotoViewerVisibleChange = useCallback((visible: boolean) => {
@@ -382,125 +401,77 @@ function SmartFeedSlideComponent({
       />
     ) : null;
 
-  if (hasStickyMedia && layoutMetrics && animatedClipHeight) {
-    canInnerScrollRef.current = true;
+  if (hasVideo) {
+    canInnerScrollRef.current = false;
     return (
       <View
         style={[styles.slide, { width: screenWidth }]}
         {...swipeUpAdvicePan.panHandlers}
       >
-        <Animated.View
-          style={[
-            styles.mediaHeader,
-            hasStickyMedia ? styles.mediaHeaderHeroRadius : null,
-            {
-              top: stickyMediaTop,
-              height: animatedClipHeight,
-            },
-          ]}
-          pointerEvents="box-none"
-          onTouchStart={() => {
-            startedOnHeroRef.current = true;
-          }}
-        >
-          {post.video_url ? (
-            <SmartFeedVideoHero
-              post={post}
-              width={screenWidth}
-              metrics={layoutMetrics}
-              scrollY={collapseScrollY}
-              onVideoTap={handleVideoTap}
-              onOpenPostMenu={() => openMenuRef.current?.()}
-              onToggleGrid={onToggleTextQuad}
-              gridActive={smartSlideTextQuadActive}
-              leaderboardRank={leaderboardRank}
-            />
-          ) : (
-            <SmartFeedPhotoHero
-              post={post}
-              width={screenWidth}
-              metrics={layoutMetrics}
-              scrollY={collapseScrollY}
-              onOpenPostMenu={() => openMenuRef.current?.()}
-              onToggleGrid={onToggleTextQuad}
-              gridActive={smartSlideTextQuadActive}
-              leaderboardRank={leaderboardRank}
-              onViewerVisibleChange={handlePhotoViewerVisibleChange}
-            />
-          )}
-        </Animated.View>
+        <SmartFeedVideoHero
+          post={post}
+          width={screenWidth}
+          viewerUserId={viewerUserId}
+          onUserPress={onUserPress}
+          onDeleted={onDeleted}
+          onAuthorBlocked={onAuthorBlocked}
+          onOpenInsights={onOpenInsights}
+          onVideoTap={handleVideoTap}
+          leaderboardRank={leaderboardRank}
+          onCaptionScrollLockChange={handlePhotoCaptionScrollLockChange}
+          openAdvicesRef={openAdvicesRef}
+        />
+      </View>
+    );
+  }
 
-        <Animated.View
-          style={[
-            styles.scrollSheetWrap,
-            {
-              marginTop: contentScrollMarginTop,
-              backgroundColor: colors.surface,
-              borderTopLeftRadius: scrollSheetTopRadius,
-              borderTopRightRadius: scrollSheetTopRadius,
-            },
-          ]}
-        >
-          <Animated.ScrollView
-            ref={scrollViewRef}
-            style={styles.contentScroll}
-            contentContainerStyle={[
-              styles.contentScrollInner,
-              {
-                paddingTop: stickyMediaCollapsePadding + Spacing.sm,
-                paddingBottom: bottomInset + SMART_FEED_SCROLL_CONTENT_BOTTOM_PADDING,
-              },
-            ]}
-            showsVerticalScrollIndicator={false}
-            nestedScrollEnabled
-            scrollEventThrottle={16}
-            onScroll={handleScroll}
-            onLayout={handleScrollViewLayout}
-            onContentSizeChange={(_w, h) => {
-              if (h > 0) scrollMetricsRef.current.contentHeight = h;
-            }}
-            onTouchStart={() => {
-              startedOnHeroRef.current = false;
-            }}
-            overScrollMode="never"
-            bounces={false}
-          >
-            <View ref={scrollContentRef} collapsable={false}>
-              {mediaContentScroll}
-            </View>
-          </Animated.ScrollView>
+  if (hasPhoto) {
+    canInnerScrollRef.current = false;
+    return (
+      <View
+        style={[styles.slide, { width: screenWidth }]}
+        {...swipeUpAdvicePan.panHandlers}
+      >
+        <SmartFeedPhotoHero
+          post={post}
+          width={screenWidth}
+          viewerUserId={viewerUserId}
+          onUserPress={onUserPress}
+          onDeleted={onDeleted}
+          onAuthorBlocked={onAuthorBlocked}
+          onOpenInsights={onOpenInsights}
+          onToggleGrid={onToggleTextQuad}
+          gridActive={smartSlideTextQuadActive}
+          leaderboardRank={leaderboardRank}
+          onViewerVisibleChange={handlePhotoViewerVisibleChange}
+          onCaptionScrollLockChange={handlePhotoCaptionScrollLockChange}
+          openAdvicesRef={openAdvicesRef}
+        />
+      </View>
+    );
+  }
 
-          {/* Borderless top fade mask so scrolled text dissolves smoothly beneath the docked media */}
-          <Animated.View
-            pointerEvents="none"
-            style={[
-              styles.scrollSheetTopFade,
-              {
-                opacity: collapseProgress,
-                borderTopLeftRadius: SCROLL_TOP_CURVE_RADIUS,
-                borderTopRightRadius: SCROLL_TOP_CURVE_RADIUS,
-              },
-            ]}
-          >
-            <Svg width="100%" height={SCROLL_TOP_FADE_HEIGHT} preserveAspectRatio="none">
-              <Defs>
-                <LinearGradient id={`scroll-curve-fade-${post.id}`} x1="0" y1="0" x2="0" y2="1">
-                  <Stop offset="0" stopColor={colors.surface} stopOpacity="1" />
-                  <Stop offset="0.24" stopColor={colors.surface} stopOpacity="1" />
-                  <Stop offset="0.6" stopColor={colors.surface} stopOpacity="0.52" />
-                  <Stop offset="1" stopColor={colors.surface} stopOpacity="0" />
-                </LinearGradient>
-              </Defs>
-              <Rect
-                x="0"
-                y="0"
-                width="100%"
-                height={SCROLL_TOP_FADE_HEIGHT}
-                fill={`url(#scroll-curve-fade-${post.id})`}
-              />
-            </Svg>
-          </Animated.View>
-        </Animated.View>
+  if (!hasVideo && !hasPhoto && !contentSized) {
+    canInnerScrollRef.current = false;
+    return (
+      <View
+        style={[styles.slide, { width: screenWidth }]}
+        {...swipeUpAdvicePan.panHandlers}
+      >
+        <SmartFeedTextHero
+          post={post}
+          width={screenWidth}
+          viewerUserId={viewerUserId}
+          onUserPress={onUserPress}
+          onDeleted={onDeleted}
+          onAuthorBlocked={onAuthorBlocked}
+          onOpenInsights={onOpenInsights}
+          onToggleGrid={onToggleTextQuad}
+          gridActive={smartSlideTextQuadActive}
+          leaderboardRank={leaderboardRank}
+          onBodyScrollLockChange={handlePhotoCaptionScrollLockChange}
+          openAdvicesRef={openAdvicesRef}
+        />
       </View>
     );
   }

@@ -791,6 +791,27 @@ async function insertOpenRouterUsageLogs(
   if (error) {
     console.error('openrouter_usage_logs insert failed:', error.message);
   }
+
+  const successRows = rows.filter(
+    (r) =>
+      r.status === 'success' &&
+      (r.app_model === 'claude' ||
+        r.app_model === 'chatgpt' ||
+        r.app_model === 'gemini' ||
+        r.app_model === 'grok' ||
+        r.app_model === 'klencr'),
+  );
+  if (successRows.length > 0) {
+    await Promise.allSettled(
+      successRows.map((r) =>
+        supabaseAdmin.rpc('increment_user_ai_model_usage', {
+          p_user_id: userId,
+          p_ai_model: r.app_model,
+          p_latency_ms: r.latency_ms ?? 0,
+        }),
+      ),
+    );
+  }
 }
 
 const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
@@ -1336,26 +1357,67 @@ async function callOpenRouter(
   }
 
   if (model === 'klencr' && hasVision) {
-    return {
-      model,
-      text:
-        'klencr 1.0 does not support photo or video analysis yet. Remove the attachment, or pick ChatGPT or Gemini for media questions.',
-    };
+    // Route free klencr vision requests through free vision-capable OpenRouter models
+    const klencrVisionSlugs = [
+      'google/gemma-3-27b-it:free',
+      'qwen/qwen2.5-vl-32b-instruct:free',
+    ];
+    const durationHint =
+      mediaContext?.isVideo &&
+      mediaContext.durationSec != null &&
+      Number.isFinite(Number(mediaContext.durationSec))
+        ? ` (${Math.round(Number(mediaContext.durationSec))}s video clip)`
+        : '';
+    const vPrompt = mediaContext?.isVideo
+      ? `[Attached image is a representative frame from the shared video${durationHint}.]\n\n${question || 'Please analyze this video frame and respond.'}`
+      : question || 'Please analyze this image and respond.';
+    const maxTokens = maxOutputTokensForSource(usageSource);
+    const systemPrompt = buildSystemPrompt(instruction ?? null, webSearchBlock ?? null, usageSource, model);
+    const vMessages: Array<Record<string, unknown>> = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: buildOpenRouterUserContent(vPrompt, visionImageUrl) },
+    ];
+    for (const vSlug of klencrVisionSlugs) {
+      const apiKey = pickApiKey(keyPool);
+      if (!apiKey) break;
+      const attempt = await callOpenRouterOnce(
+        apiKey,
+        apiKeyLabel(keyPool, apiKey),
+        model,
+        vSlug,
+        klencrVisionSlugs,
+        vMessages,
+        true,
+        maxTokens,
+      );
+      if (attempt.ok) {
+        return { model, text: attempt.text, usageLog: attempt.usageLog };
+      }
+    }
+    // If free vision slugs are temporarily busy and we have text context, still answer from text context
+    if (!question.trim()) {
+      return {
+        model,
+        text:
+          'klencr 1.0 free vision is busy right now. Pick Gemini, ChatGPT, Claude, or Grok for photo/video analysis, or try again in a moment.',
+      };
+    }
   }
 
   const routeModels = resolveRouteModels(model, primarySlug, modelTier);
 
   try {
+    const effectiveVisionUrl = model === 'klencr' ? null : visionImageUrl;
     let prompt = question;
-    if (visionImageUrl) {
+    if (effectiveVisionUrl) {
       if (mediaContext?.isVideo) {
         const durationHint =
           mediaContext.durationSec != null && Number.isFinite(Number(mediaContext.durationSec))
             ? ` The clip is about ${Math.round(Number(mediaContext.durationSec))} seconds.`
             : '';
-        prompt =
-          question ||
-          `Please analyze this video clip based on the attached frame.${durationHint} Describe what you see and respond to any question in the caption.`;
+        prompt = question
+          ? `[Attached image is a representative frame from the user's shared video clip.${durationHint}]\n\n${question}`
+          : `Please analyze this video clip based on the attached frame.${durationHint} Describe what you see and respond to any question in the caption.`;
       } else {
         prompt =
           question ||
@@ -1367,7 +1429,7 @@ async function callOpenRouter(
     const systemPrompt = buildSystemPrompt(instruction ?? null, webSearchBlock ?? null, usageSource, model);
     const messages: Array<Record<string, unknown>> = [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: buildOpenRouterUserContent(prompt, visionImageUrl) },
+      { role: 'user', content: buildOpenRouterUserContent(prompt, effectiveVisionUrl) },
     ];
 
     let lastError = 'Unknown OpenRouter error';
@@ -1836,7 +1898,7 @@ serve(async (req) => {
 
     const isSmartfeedNormal = usageSource === 'smartfeed' && modelTier === 'normal';
 
-    if (isSmartfeedNormal) {
+    if (isSmartfeedNormal && !isPremium) {
       const smartfeedDaily = await getSmartfeedNormalAiDailyQuota(supabaseAdmin, user.id);
       if (smartfeedDaily.limit <= 0) {
         return new Response(
@@ -1862,7 +1924,7 @@ serve(async (req) => {
     const override =
       overrideRaw != null && Number.isFinite(Number(overrideRaw)) ? Math.floor(Number(overrideRaw)) : null;
 
-    if (usageSource === 'chat') {
+    if (usageSource === 'chat' && !isPremium) {
       const studioDaily = await getAiStudioDailyQuota(supabaseAdmin, user.id, isPremium, override);
       if (studioDaily.limit <= 0) {
         return new Response(
@@ -1928,32 +1990,31 @@ serve(async (req) => {
         Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0),
       ).toISOString();
 
-      const { count: videosToday, error: videoCountErr } = await supabaseAdmin
-        .from('questions')
-        .select('id', { count: 'exact', head: true })
-        .eq('user_id', user.id)
-        .not('video_url', 'is', null)
-        .gte('created_at', startUtc);
+      const videoOverrideRaw = profile?.daily_video_post_limit;
+      const videoOverride =
+        videoOverrideRaw != null && Number.isFinite(Number(videoOverrideRaw))
+          ? Math.floor(Number(videoOverrideRaw))
+          : null;
+      if (!isPremium && videoOverride != null && videoOverride >= 0) {
+        const { count: videosToday, error: videoCountErr } = await supabaseAdmin
+          .from('questions')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', user.id)
+          .not('video_url', 'is', null)
+          .gte('created_at', startUtc);
 
-      if (videoCountErr) {
-        console.error('video quota count:', videoCountErr.message);
-      } else {
-        const videoOverrideRaw = profile?.daily_video_post_limit;
-        const videoOverride =
-          videoOverrideRaw != null && Number.isFinite(Number(videoOverrideRaw))
-            ? Math.floor(Number(videoOverrideRaw))
-            : null;
-        let dailyVideoLimit = PREMIUM_DAILY_VIDEO_LIMIT;
-        if (videoOverride != null && videoOverride >= 0) {
-          dailyVideoLimit = Math.min(videoOverride, 999);
-        }
-        if ((videosToday ?? 0) >= dailyVideoLimit) {
-          return new Response(
-            JSON.stringify({
-              error: `Daily video limit reached (${dailyVideoLimit}/day). Try again tomorrow.`,
-            }),
-            { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-          );
+        if (videoCountErr) {
+          console.error('video quota count:', videoCountErr.message);
+        } else {
+          const dailyVideoLimit = Math.min(videoOverride, 999);
+          if ((videosToday ?? 0) >= dailyVideoLimit) {
+            return new Response(
+              JSON.stringify({
+                error: `Daily video limit reached (${dailyVideoLimit}/day). Try again tomorrow.`,
+              }),
+              { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+            );
+          }
         }
       }
     }

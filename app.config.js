@@ -96,6 +96,7 @@ module.exports = {
       ...(appJson.expo.ios ?? {}),
       infoPlist: {
         ...(appJson.expo.ios?.infoPlist ?? {}),
+        UIBackgroundModes: ['remote-notification'],
         NSMicrophoneUsageDescription:
           'Allow klencr to use the microphone for voice input in AI Studio.',
         NSSpeechRecognitionUsageDescription:

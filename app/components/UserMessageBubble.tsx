@@ -5,27 +5,26 @@ import {
   Pressable,
   StyleSheet,
   Platform,
-  Modal,
-  StatusBar,
-  TouchableOpacity,
 } from 'react-native';
 import { Image } from 'expo-image';
-import { Video, ResizeMode } from '../lib/expoAvCompat';
 import { Ionicons } from '@expo/vector-icons';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { VideoPosterImage } from './VideoPosterImage';
 import { CachedImageViewer, makeImageViewerHeader } from './ImageViewerSafeHeader';
+import { useSmartFeedFullViewOverlay } from '../contexts/SmartFeedFullViewOverlayContext';
+import { setSmartFeedHeroRect } from '../contexts/SmartFeedVideoActiveContext';
+import { useAuth } from '../contexts/AuthContext';
 import * as Clipboard from 'expo-clipboard';
 import { showCopiedToast } from '../lib/copyToast';
-import { formatVideoDuration } from '../lib/videoUpload';
 import { BorderRadius, FontSize, Spacing } from '../constants/theme';
 import { chatMessageTextStyle } from '../lib/multilingualText';
 import type { ThemeColors } from '../constants/theme';
-import type { AIAttachment } from '../types/aiStudio';
+import type { QuestionWithAnswers } from '../types/database';
+import type { AIAttachment, AIStudioSharedPost } from '../types/aiStudio';
 
 type UserMessageBubbleProps = {
   userText: string;
   attachments: AIAttachment[];
+  sharedPost?: AIStudioSharedPost;
   isDark: boolean;
   colors: ThemeColors;
   onEdit?: () => void;
@@ -34,16 +33,19 @@ type UserMessageBubbleProps = {
 export function UserMessageBubble({
   userText,
   attachments,
+  sharedPost,
   isDark,
   colors,
   onEdit,
 }: UserMessageBubbleProps) {
-  const insets = useSafeAreaInsets();
-  const fullVideoRef = useRef<Video>(null);
+  const { user } = useAuth();
+  const { isFullViewOpen, openFullViewVideo } = useSmartFeedFullViewOverlay();
   const [hovered, setHovered] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [imageViewerOpen, setImageViewerOpen] = useState(false);
-  const [videoViewerOpen, setVideoViewerOpen] = useState(false);
+  const [hideInlineImage, setHideInlineImage] = useState(false);
+  const [imageAspect, setImageAspect] = useState<number | undefined>(undefined);
+  const mediaFrameRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const userBubbleBg = isDark ? '#2A2A2A' : '#E8E8ED';
   const userTextColor = isDark ? '#FFFFFF' : '#1C1C1E';
@@ -54,28 +56,134 @@ export function UserMessageBubble({
   const actionBg = isDark ? 'rgba(255,255,255,0.08)' : colors.surface;
   const actionBorder = isDark ? 'rgba(255,255,255,0.12)' : colors.borderLight;
 
-  const hasImage = attachments.some((a) => a.type === 'image');
-  const hasVideo = attachments.some((a) => a.type === 'video');
   const imageAtt = attachments.find((a) => a.type === 'image');
   const videoAtt = attachments.find((a) => a.type === 'video');
   const fileAtts = attachments.filter((a) => a.type === 'file' || a.type === 'audio');
-  const canCopy = userText.trim().length > 0;
 
-  const imageUri = imageAtt?.uploadedUrl ?? imageAtt?.uri ?? null;
+  const videoUri = videoAtt?.uploadedUrl ?? videoAtt?.uri ?? sharedPost?.videoUrl ?? null;
+  const imageUri =
+    imageAtt?.uploadedUrl ??
+    imageAtt?.uri ??
+    (!videoUri ? sharedPost?.imageUrl ?? null : null);
+  const videoThumbUri =
+    videoAtt?.thumbnailUrl ??
+    sharedPost?.videoThumbnailUrl ??
+    (videoUri ? sharedPost?.imageUrl ?? null : null);
+  const videoDurationSec = videoAtt?.durationSec ?? sharedPost?.videoDurationSec ?? null;
+  const hasVideo = Boolean(videoUri);
+  const hasImage = Boolean(imageUri) && !hasVideo;
+
+  const sharedCaption = sharedPost?.caption?.trim() ?? '';
+  const displayUserText =
+    sharedCaption && userText.trim() === sharedCaption ? '' : userText;
+  const copyPayload = [sharedCaption, displayUserText.trim()].filter(Boolean).join('\n\n');
+  const canCopy = copyPayload.length > 0;
+
+  const mediaHeroId = useMemo(
+    () =>
+      imageAtt?.sourcePostId ??
+      videoAtt?.sourcePostId ??
+      sharedPost?.postId ??
+      `thread-media-${imageUri ?? videoUri ?? 'item'}`,
+    [imageAtt?.sourcePostId, imageUri, sharedPost?.postId, videoAtt?.sourcePostId, videoUri],
+  );
+
+  const measureMediaRect = useCallback(() => {
+    if (!mediaFrameRef.current?.measureInWindow) return;
+    mediaFrameRef.current.measureInWindow((x, y, w, h) => {
+      if (w > 20 && h > 20) {
+        setSmartFeedHeroRect(mediaHeroId, {
+          x,
+          y,
+          width: w,
+          height: h,
+          borderRadius: BorderRadius.lg,
+        });
+      }
+    });
+  }, [mediaHeroId]);
 
   const ImageViewerHeader = useMemo(
-    () => makeImageViewerHeader(() => setImageViewerOpen(false)),
+    () =>
+      makeImageViewerHeader(() => {
+        setHideInlineImage(false);
+        setImageViewerOpen(false);
+      }),
     [],
   );
 
-  const closeVideoViewer = useCallback(async () => {
-    try {
-      await fullVideoRef.current?.pauseAsync();
-    } catch {
-      /* ignore */
+  const openImageFullView = useCallback(() => {
+    if (!imageUri) return;
+    if (mediaFrameRef.current?.measureInWindow) {
+      mediaFrameRef.current.measureInWindow((x, y, w, h) => {
+        if (w > 20 && h > 20) {
+          setSmartFeedHeroRect(mediaHeroId, {
+            x,
+            y,
+            width: w,
+            height: h,
+            borderRadius: BorderRadius.lg,
+          });
+        }
+        setImageViewerOpen(true);
+      });
+      return;
     }
-    setVideoViewerOpen(false);
-  }, []);
+    setImageViewerOpen(true);
+  }, [imageUri, mediaHeroId]);
+
+  const openVideoFullView = useCallback(() => {
+    if (!videoUri) return;
+    const videoPost: QuestionWithAnswers = {
+      id: mediaHeroId,
+      user_id: user?.id ?? 'thread-user',
+      question_text: userText,
+      image_url: null,
+      video_url: videoUri,
+      video_thumbnail_url: videoThumbUri,
+      video_duration_sec: videoDurationSec,
+      is_published: true,
+      is_surprised: false,
+      created_at: new Date().toISOString(),
+      ai_answers: [],
+      reaction_counts: { funny: 0, smart: 0, god: 0 },
+      comment_count: 0,
+      user: {
+        id: user?.id ?? 'thread-user',
+        display_name: sharedPost?.authorName ?? user?.display_name ?? 'You',
+        avatar_url: sharedPost?.authorAvatarUrl ?? user?.avatar_url ?? null,
+        is_premium: false,
+      },
+    };
+    if (mediaFrameRef.current?.measureInWindow) {
+      mediaFrameRef.current.measureInWindow((x, y, w, h) => {
+        if (w > 20 && h > 20) {
+          setSmartFeedHeroRect(mediaHeroId, {
+            x,
+            y,
+            width: w,
+            height: h,
+            borderRadius: BorderRadius.lg,
+          });
+        }
+        openFullViewVideo(videoPost, 0, { keepPlayingOnClose: false });
+      });
+      return;
+    }
+    openFullViewVideo(videoPost, 0, { keepPlayingOnClose: false });
+  }, [
+    mediaHeroId,
+    openFullViewVideo,
+    sharedPost?.authorAvatarUrl,
+    sharedPost?.authorName,
+    user?.avatar_url,
+    user?.display_name,
+    user?.id,
+    userText,
+    videoDurationSec,
+    videoThumbUri,
+    videoUri,
+  ]);
 
   const showActions =
     Platform.OS === 'web'
@@ -84,9 +192,9 @@ export function UserMessageBubble({
 
   const copyMessage = useCallback(async () => {
     if (!canCopy) return;
-    await Clipboard.setStringAsync(userText);
+    await Clipboard.setStringAsync(copyPayload);
     showCopiedToast('Message copied');
-  }, [canCopy, userText]);
+  }, [canCopy, copyPayload]);
 
   const userMessageTextStyle = useMemo(
     () => chatMessageTextStyle([styles.text, { color: userTextColor }]),
@@ -95,7 +203,10 @@ export function UserMessageBubble({
 
   const mediaFrameBorder = isDark ? 'rgba(255,255,255,0.1)' : colors.borderLight;
   const mediaFrameBg = isDark ? '#121214' : '#F3F4F8';
-  const hasCaption = userText.length > 0;
+  const sharedCardBg = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.055)';
+  const sharedCardBorder = isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.09)';
+  const sharedMetaColor = isDark ? 'rgba(255,255,255,0.68)' : 'rgba(60,60,67,0.72)';
+  const hasCaption = displayUserText.length > 0 || sharedCaption.length > 0;
   const imageOnly =
     hasImage && !hasVideo && !hasCaption && fileAtts.length === 0;
 
@@ -157,60 +268,68 @@ export function UserMessageBubble({
             imageOnly ? styles.bubbleImageOnly : hasImage || hasVideo ? styles.bubbleWithMedia : null,
           ]}
         >
-          {hasImage && imageAtt && imageUri ? (
-            <Pressable
-              onPress={() => setImageViewerOpen(true)}
-              style={[styles.mediaFrame, hasCaption ? styles.mediaFrameWithCaption : null]}
-              accessibilityRole="button"
-              accessibilityLabel="View full photo"
+          {hasImage && imageUri ? (
+            <View
+              ref={mediaFrameRef}
+              onLayout={measureMediaRect}
+              collapsable={false}
+              style={{ opacity: hideInlineImage ? 0 : 1 }}
             >
-              <Image
-                source={{ uri: imageUri }}
-                style={styles.mediaFill}
-                contentFit="cover"
-                cachePolicy="memory-disk"
-              />
-            </Pressable>
+              <Pressable
+                onPressIn={measureMediaRect}
+                onPress={openImageFullView}
+                style={[styles.mediaFrame, hasCaption ? styles.mediaFrameWithCaption : null]}
+                accessibilityRole="button"
+                accessibilityLabel="View full photo"
+              >
+                <Image
+                  source={{ uri: imageUri }}
+                  style={styles.mediaFill}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                  onLoad={(ev) => {
+                    const w = ev.source?.width;
+                    const h = ev.source?.height;
+                    if (typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0) {
+                      setImageAspect(w / h);
+                    }
+                  }}
+                />
+              </Pressable>
+            </View>
           ) : null}
 
-          {hasVideo && videoAtt ? (
-            <Pressable
-              onPress={() => setVideoViewerOpen(true)}
-              style={[
-                styles.mediaFrame,
-                { backgroundColor: mediaFrameBg, borderColor: mediaFrameBorder },
-                hasCaption ? styles.mediaFrameWithCaption : null,
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel="View full video"
+          {hasVideo && videoUri ? (
+            <View
+              ref={mediaFrameRef}
+              onLayout={measureMediaRect}
+              collapsable={false}
+              style={{ opacity: isFullViewOpen ? 0.99 : 1 }}
             >
-              <VideoPosterImage
-                videoUrl={videoAtt.uri}
-                style={styles.mediaFill}
-                recyclingKey={videoAtt.uri}
-              />
-              <View style={styles.scrim} pointerEvents="none" />
-              <View style={styles.videoPlayCenter} pointerEvents="none">
-                <View style={[styles.playBtn, { backgroundColor: colors.primary }]}>
-                  <Ionicons name="play" size={18} color="#fff" style={styles.playIcon} />
-                </View>
-              </View>
-              {videoAtt.durationSec != null ? (
-                <View style={styles.durationBadge} pointerEvents="none">
-                  <Text style={styles.durationText}>{formatVideoDuration(videoAtt.durationSec)}</Text>
-                </View>
-              ) : null}
-              <View
-                style={[styles.typeBadge, { backgroundColor: `${colors.primary}${isDark ? 'CC' : 'E6'}` }]}
-                pointerEvents="none"
+              <Pressable
+                onPressIn={measureMediaRect}
+                onPress={openVideoFullView}
+                style={[
+                  styles.mediaFrame,
+                  { backgroundColor: mediaFrameBg, borderColor: mediaFrameBorder },
+                  hasCaption ? styles.mediaFrameWithCaption : null,
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="View full video"
               >
-                <Ionicons name="videocam" size={11} color="#fff" />
-                <Text style={styles.typeBadgeText}>Video</Text>
-              </View>
-              <View style={styles.expandHint} pointerEvents="none">
-                <Ionicons name="expand-outline" size={14} color="#fff" />
-              </View>
-            </Pressable>
+                <VideoPosterImage
+                  videoUrl={videoUri}
+                  videoThumbnailUrl={videoThumbUri}
+                  style={styles.mediaFill}
+                  recyclingKey={videoUri}
+                />
+                <View style={styles.videoPlayCenter} pointerEvents="none">
+                  <View style={styles.simplePlayBtn}>
+                    <Ionicons name="play" size={20} color="#FFFFFF" style={styles.playIcon} />
+                  </View>
+                </View>
+              </Pressable>
+            </View>
           ) : null}
 
           {fileAtts.map((att, i) => (
@@ -231,9 +350,32 @@ export function UserMessageBubble({
             </View>
           ))}
 
-          {userText.length > 0 ? (
+          {sharedCaption.length > 0 ? (
+            <View
+              style={[
+                styles.sharedQuoteCard,
+                {
+                  backgroundColor: sharedCardBg,
+                  borderColor: sharedCardBorder,
+                  borderLeftColor: colors.primary,
+                },
+                displayUserText.length > 0 ? styles.sharedQuoteCardSpaced : null,
+              ]}
+            >
+              <View style={styles.sharedQuoteHeader}>
+                <Text style={[styles.sharedQuoteAuthor, { color: sharedMetaColor }]} numberOfLines={1}>
+                  {sharedPost?.authorName ? `Shared from ${sharedPost.authorName}` : 'Shared Smart Feed post'}
+                </Text>
+              </View>
+              <Text style={[styles.sharedQuoteBody, { color: userTextColor }]}>
+                {sharedCaption}
+              </Text>
+            </View>
+          ) : null}
+
+          {displayUserText.length > 0 ? (
             <Text style={[userMessageTextStyle, hasImage || hasVideo ? styles.captionText : null]}>
-              {userText}
+              {displayUserText}
             </Text>
           ) : null}
         </View>
@@ -243,42 +385,16 @@ export function UserMessageBubble({
         <CachedImageViewer
           visible={imageViewerOpen}
           uri={imageUri}
-          onRequestClose={() => setImageViewerOpen(false)}
+          postId={mediaHeroId}
+          initialAspectRatio={imageAspect}
+          onViewerShown={() => setHideInlineImage(true)}
+          onBeforeClose={() => setHideInlineImage(false)}
+          onRequestClose={() => {
+            setHideInlineImage(false);
+            setImageViewerOpen(false);
+          }}
           HeaderComponent={ImageViewerHeader}
         />
-      ) : null}
-
-      {hasVideo && videoAtt ? (
-        <Modal
-          visible={videoViewerOpen}
-          animationType="fade"
-          statusBarTranslucent
-          onRequestClose={() => void closeVideoViewer()}
-        >
-          {Platform.OS === 'android' ? (
-            <StatusBar backgroundColor="#000" barStyle="light-content" translucent />
-          ) : null}
-          <View style={styles.videoViewerRoot}>
-            <Video
-              ref={fullVideoRef}
-              source={{ uri: videoAtt.uri }}
-              style={styles.videoViewerPlayer}
-              resizeMode={ResizeMode.CONTAIN}
-              useNativeControls
-              shouldPlay
-              isLooping={false}
-            />
-            <TouchableOpacity
-              onPress={() => void closeVideoViewer()}
-              hitSlop={{ top: 16, left: 16, bottom: 16, right: 16 }}
-              style={[styles.videoViewerClose, { top: insets.top + 8 }]}
-              accessibilityRole="button"
-              accessibilityLabel="Close video"
-            >
-              <Ionicons name="close" size={22} color="#FFF" />
-            </TouchableOpacity>
-          </View>
-        </Modal>
       ) : null}
     </View>
   );
@@ -338,67 +454,51 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
-  scrim: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(0,0,0,0.18)',
-  },
   videoPlayCenter: {
-    ...StyleSheet.absoluteFill,
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  playBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+  simplePlayBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(0,0,0,0.48)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   playIcon: {
     marginLeft: 2,
   },
-  durationBadge: {
-    position: 'absolute',
-    left: Spacing.sm,
-    bottom: Spacing.sm,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: BorderRadius.full,
-    backgroundColor: 'rgba(0,0,0,0.62)',
-  },
-  durationText: {
-    color: '#fff',
-    fontSize: FontSize.xs,
-    fontWeight: '700',
-  },
-  typeBadge: {
-    position: 'absolute',
-    left: Spacing.sm,
-    top: Spacing.sm,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
-  },
-  typeBadgeText: {
-    color: '#fff',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-  },
-  expandHint: {
-    position: 'absolute',
-    right: Spacing.sm,
-    bottom: Spacing.sm,
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(0,0,0,0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   captionText: {
     paddingHorizontal: Spacing.xs,
     paddingBottom: Spacing.xs,
+  },
+  sharedQuoteCard: {
+    borderRadius: BorderRadius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderLeftWidth: 3,
+    paddingHorizontal: Spacing.sm + 2,
+    paddingVertical: Spacing.xs + 3,
+    minWidth: 160,
+  },
+  sharedQuoteCardSpaced: {
+    marginBottom: Spacing.xs + 2,
+  },
+  sharedQuoteHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginBottom: 2,
+  },
+  sharedQuoteAuthor: {
+    fontSize: FontSize.xs,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  sharedQuoteBody: {
+    fontSize: FontSize.sm,
+    lineHeight: 19,
   },
   filePill: {
     flexDirection: 'row',

@@ -40,16 +40,12 @@ export function SavePostButton({
   const handlePress = async () => {
     if (disabled || busy) return;
     const wasSaved = saved;
+    onSavedChange?.(!wasSaved);
+    if (!wasSaved && showAddedToast) showAddedToCollectionsToast();
     try {
       await toggle();
-      if (!wasSaved) {
-        onSavedChange?.(true);
-        if (showAddedToast) showAddedToCollectionsToast();
-      } else {
-        onSavedChange?.(false);
-      }
     } catch {
-      /* hook reverts optimistic state */
+      onSavedChange?.(wasSaved);
     }
   };
 

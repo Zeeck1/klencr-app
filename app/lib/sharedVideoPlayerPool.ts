@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
 import {
   createVideoPlayer,
   type VideoPlayer,
@@ -31,6 +32,17 @@ type PoolEntry = {
 };
 
 const pool = new Map<string, PoolEntry>();
+
+AppState.addEventListener('change', (state) => {
+  if (state === 'active') return;
+  for (const entry of pool.values()) {
+    try {
+      if (entry.player.playing) entry.player.pause();
+    } catch {
+      /* ignore */
+    }
+  }
+});
 
 function clearEntryTimers(entry: PoolEntry): void {
   if (entry.pauseTimer) {
@@ -82,7 +94,7 @@ function createConfiguredPlayer(videoUrl: string, muted: boolean): VideoPlayer {
     player.preservesPitch = true;
     player.timeUpdateEventInterval = 0;
     player.bufferOptions = {
-      preferredForwardBufferDuration: 6,
+      preferredForwardBufferDuration: 3.5,
       minBufferForPlayback: 1,
       waitsToMinimizeStalling: false,
     };

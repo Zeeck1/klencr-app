@@ -31,6 +31,7 @@ import { prepareAiResponseText } from '../lib/decodeHtmlEntities';
 import { registerImageViewerSplitSheet } from '../lib/imageViewerSplitRegistry';
 import { supabase } from '../lib/supabase';
 import { subscribePostReactionChanged, promptReportAdvice } from '../lib/postActions';
+import { triggerSelectionHaptic } from '../lib/haptics';
 import { SmartFeedSectionDivider } from './SmartFeedAiResponses';
 import { SmartFeedAiResponses } from './SmartFeedAiResponses';
 import { AiResponseContent } from './AiResponseContent';
@@ -114,8 +115,8 @@ function formatShortAdviceTime(isoDate: string): string {
   return `${years}y`;
 }
 
-const MAX_ADVICE_WORDS = 50;
-const MAX_ADVICE_CHARS = 280;
+const MAX_ADVICE_WORDS = 40;
+const MAX_ADVICE_CHARS = 224;
 
 function truncateAdviceByWords(raw: string, maxWords = MAX_ADVICE_WORDS): {
   text: string;
@@ -205,46 +206,31 @@ function SmartFeedAdviceCard({
         accessibilityRole="button"
         accessibilityLabel={`View ${comment.user?.display_name ?? 'user'} profile`}
       >
-        <View style={styles.adviceAvatarOuter}>
-          <View
-            style={[
-              styles.adviceAvatar,
-              isNested && styles.adviceAvatarNested,
-              { backgroundColor: colors.primary },
-            ]}
-          >
-            {comment.user?.avatar_url ? (
-              <Image
-                source={{ uri: comment.user.avatar_url }}
-                style={styles.adviceAvatarImage}
-                contentFit="cover"
-                cachePolicy="memory-disk"
-              />
-            ) : (
-              <Text
-                style={[
-                  styles.adviceAvatarText,
-                  isNested && styles.adviceAvatarTextNested,
-                  { color: colors.white },
-                ]}
-              >
-                {(comment.user?.display_name ?? 'U')[0].toUpperCase()}
-              </Text>
-            )}
-          </View>
-          {aiMention ? (
-            <View
+        <View
+          style={[
+            styles.adviceAvatar,
+            isNested && styles.adviceAvatarNested,
+            { backgroundColor: colors.primary },
+          ]}
+        >
+          {comment.user?.avatar_url ? (
+            <Image
+              source={{ uri: comment.user.avatar_url }}
+              style={styles.adviceAvatarImage}
+              contentFit="cover"
+              cachePolicy="memory-disk"
+            />
+          ) : (
+            <Text
               style={[
-                styles.mentionUserBadge,
-                {
-                  backgroundColor: isDark ? '#1B1A2B' : colors.surface,
-                  borderColor: getModelAccent(aiMention.model_name, colors) + '88',
-                },
+                styles.adviceAvatarText,
+                isNested && styles.adviceAvatarTextNested,
+                { color: colors.white },
               ]}
             >
-              <AiModelLogo model={aiMention.model_name} size={12} isDark={isDark} />
-            </View>
-          ) : null}
+              {(comment.user?.display_name ?? 'U')[0].toUpperCase()}
+            </Text>
+          )}
         </View>
       </TouchableOpacity>
 
@@ -264,18 +250,32 @@ function SmartFeedAdviceCard({
             </Text>
             {comment.user?.is_premium ? <PremiumBlueMark size={13} /> : null}
             {aiMention ? (
-              <Text
-                style={[
-                  styles.mentionByUser,
-                  {
-                    color: isDark ? 'rgba(255,255,255,0.68)' : 'rgba(15,23,42,0.58)',
-                    fontWeight: '600',
-                  },
-                ]}
-                numberOfLines={1}
-              >
-                · {getAnswerModelLabel(aiMention.model_name)}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Text
+                  style={[
+                    styles.mentionByUser,
+                    {
+                      color: isDark ? 'rgba(255,255,255,0.68)' : 'rgba(15,23,42,0.58)',
+                      fontWeight: '600',
+                    },
+                  ]}
+                >
+                  ·
+                </Text>
+                <AiModelLogo model={aiMention.model_name} size={13} isDark={isDark} />
+                <Text
+                  style={[
+                    styles.mentionByUser,
+                    {
+                      color: isDark ? 'rgba(255,255,255,0.68)' : 'rgba(15,23,42,0.58)',
+                      fontWeight: '600',
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {getAnswerModelLabel(aiMention.model_name)}
+                </Text>
+              </View>
             ) : null}
           </TouchableOpacity>
           <Text style={[styles.adviceTime, { color: colors.textTertiary }]}>
@@ -324,7 +324,11 @@ function SmartFeedAdviceCard({
         <View style={styles.adviceActionsRow}>
           <View style={styles.adviceActionsLeft}>
             <TouchableOpacity
-              onPress={() => canLike && onToggleLike?.(comment.id)}
+              onPress={() => {
+                if (!canLike) return;
+                triggerSelectionHaptic();
+                onToggleLike?.(comment.id);
+              }}
               disabled={!canLike}
               style={styles.adviceActionBtn}
               hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}

@@ -9,6 +9,7 @@ type SmartFeedFollowLabelProps = {
   busy?: boolean;
   onPress: () => void;
   compact?: boolean;
+  borderless?: boolean;
 };
 
 function SmartFeedFollowLabelComponent({
@@ -16,6 +17,7 @@ function SmartFeedFollowLabelComponent({
   busy = false,
   onPress,
   compact = false,
+  borderless = false,
 }: SmartFeedFollowLabelProps) {
   const { colors, isDark } = useTheme();
 
@@ -30,15 +32,18 @@ function SmartFeedFollowLabelComponent({
         styles.button,
         compact && styles.buttonCompact,
         following ? styles.buttonFollowing : styles.buttonFollow,
+        borderless && styles.buttonBorderless,
         {
           backgroundColor: following
-            ? isDark
-              ? 'rgba(255,255,255,0.08)'
+            ? isDark || borderless
+              ? 'rgba(255,255,255,0.14)'
               : colors.borderLight
-            : isDark
-              ? colors.primary + '32'
-              : colors.primary + '16',
-          borderColor: following ? 'transparent' : colors.primary + '55',
+            : borderless
+              ? colors.primary + '44'
+              : isDark
+                ? colors.primary + '32'
+                : colors.primary + '16',
+          borderColor: borderless || following ? 'transparent' : colors.primary + '55',
           opacity: busy ? 0.6 : 1,
         },
       ]}
@@ -48,7 +53,15 @@ function SmartFeedFollowLabelComponent({
           styles.label,
           compact && styles.labelCompact,
           !following && styles.labelFollow,
-          { color: following ? colors.textSecondary : colors.primary },
+          {
+            color: borderless
+              ? following
+                ? 'rgba(255,255,255,0.82)'
+                : '#FFFFFF'
+              : following
+                ? colors.textSecondary
+                : colors.primary,
+          },
         ]}
       >
         {following ? SocialLabels.hooked : SocialLabels.hook}
@@ -75,6 +88,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     minWidth: 64,
+  },
+  buttonBorderless: {
+    borderWidth: 0,
+    minWidth: 0,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
   },
   label: {
     fontSize: FontSize.xs,

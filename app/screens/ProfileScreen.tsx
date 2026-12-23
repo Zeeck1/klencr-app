@@ -31,10 +31,20 @@ import { useLeaderboardRanks, type LeaderboardRank } from '../hooks/useLeaderboa
 import { useSubscription } from '../hooks/useSubscription';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
-import { fetchFeed, fetchSavedPosts, getFollowers, getFollowing } from '../lib/api';
+import {
+  fetchFeed,
+  fetchSavedPosts,
+  fetchUserTopAiModels,
+  getFollowers,
+  getFollowing,
+  type UserTopAiModel,
+} from '../lib/api';
+import { AiModelLogo } from '../components/AiModelLogo';
+import { MODEL_BRAND } from '../types/models';
 import { getOrCreateConversation } from '../lib/chatService';
 import { prefetchPostThumbnailsBatch } from '../lib/videoPrefetch';
 import { subscribePostDeleted } from '../lib/postActions';
+import { cachedQuery } from '../lib/queryCache';
 import { copyProfileLink, promptReportUserProfile, shareUserProfile } from '../lib/profileActions';
 import { supabase } from '../lib/supabase';
 import type { QuestionWithAnswers, User } from '../types/database';
@@ -322,15 +332,18 @@ export function ProfileScreen({
     }
   }, [authUser, isOwnProfile]);
 
-  const [profileUser, setProfileUser] = useState<User | null>(null);
+  const [profileUser, setProfileUser] = useState<User | null>(() =>
+    isOwnProfile && authUser ? authUser : null,
+  );
   const [posts, setPosts] = useState<QuestionWithAnswers[]>([]);
   const [savedPosts, setSavedPosts] = useState<QuestionWithAnswers[]>([]);
   const [followers, setFollowers] = useState<Partial<User>[]>([]);
   const [following, setFollowing] = useState<Partial<User>[]>([]);
+  const [topAiModels, setTopAiModels] = useState<UserTopAiModel[]>([]);
   const [activeTab, setActiveTab] = useState<ProfileTab>(initialActiveTab ?? 'posts');
   const [postsMediaFilter, setPostsMediaFilter] = useState<SmartFeedPostType>('text');
   const [savedMediaFilter, setSavedMediaFilter] = useState<SmartFeedPostType>('text');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !(isOwnProfile && authUser));
   const [refreshing, setRefreshing] = useState(false);
   // Once user pulls to refresh on this profile visit, keep cover/avatar Live Photos static.
   const [freezeLiveMediaOnRefresh, setFreezeLiveMediaOnRefresh] = useState(false);
@@ -527,6 +540,23 @@ export function ProfileScreen({
     [scrollY, bannerHeight],
   );
 
+  const fallbackTopAiModels = useMemo<UserTopAiModel[]>(() => {
+    if (posts.length === 0) return [];
+    const counts = new Map<UserTopAiModel['ai_model'], number>();
+    for (const p of posts) {
+      for (const ans of p.ai_answers ?? []) {
+        const m = ans.model_name as UserTopAiModel['ai_model'];
+        if (m === 'claude' || m === 'chatgpt' || m === 'gemini' || m === 'grok' || m === 'klencr') {
+          counts.set(m, (counts.get(m) ?? 0) + 1);
+        }
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([ai_model, usage_count]) => ({ ai_model, usage_count }));
+  }, [posts]);
+
   const {
     isFollowing,
     followerCount,
@@ -561,33 +591,54 @@ export function ProfileScreen({
   }, [visibleTabs, activeTab]);
 
   const loadProfile = useCallback(async () => {
-    setLoading(true);
+    const hasInitialUser = isOwnProfile && Boolean(authUserRef.current);
+    if (!hasInitialUser) {
+      setLoading(true);
+    }
     setError(null);
+
+    const postsPromise = fetchFeed(0, 24, profileUserId)
+      .then((feedData) => {
+        setPosts(feedData);
+        prefetchPostThumbnailsBatch(feedData.slice(0, 6));
+      })
+      .catch(() => {});
+
+    const topModelsPromise = fetchUserTopAiModels(profileUserId, 3)
+      .then(setTopAiModels)
+      .catch(() => {});
+
+    const secondaryPromise = Promise.all([
+      fetchSavedPosts(profileUserId, 0, 24).catch(() => [] as QuestionWithAnswers[]),
+      getFollowers(profileUserId).catch(() => [] as Partial<User>[]),
+      getFollowing(profileUserId).catch(() => [] as Partial<User>[]),
+    ]).then(([savedData, followersData, followingData]) => {
+      setSavedPosts(savedData);
+      setFollowers(followersData);
+      setFollowing(followingData);
+    });
+
     try {
-      const [userRes, feedData, savedData, followersData, followingData] = await Promise.all([
-        supabase.from('users').select('*').eq('id', profileUserId).single(),
-        fetchFeed(0, 50, profileUserId).catch(() => [] as QuestionWithAnswers[]),
-        fetchSavedPosts(profileUserId).catch(() => [] as QuestionWithAnswers[]),
-        getFollowers(profileUserId).catch(() => [] as Partial<User>[]),
-        getFollowing(profileUserId).catch(() => [] as Partial<User>[]),
-      ]);
+      const userData = await cachedQuery<User | null>(
+        `profile_user:${profileUserId}`,
+        20_000,
+        async () => {
+          const { data } = await supabase
+            .from('users')
+            .select('*')
+            .eq('id', profileUserId)
+            .single();
+          return (data as User | null) ?? null;
+        },
+      );
 
-      const { data } = userRes;
-
-      if (data) {
-        setProfileUser(data as User);
+      if (userData) {
+        setProfileUser(userData);
       } else if (isOwnProfile && authUserRef.current) {
         setProfileUser(authUserRef.current);
       } else {
         setError('Could not load profile');
       }
-
-      setPosts(feedData);
-      setSavedPosts(savedData);
-      setFollowers(followersData);
-      setFollowing(followingData);
-      // Eagerly prefetch first few video posts so tapping is instant
-      prefetchPostThumbnailsBatch(feedData.slice(0, 6));
     } catch {
       if (isOwnProfile && authUserRef.current) {
         setProfileUser(authUserRef.current);
@@ -597,6 +648,8 @@ export function ProfileScreen({
     } finally {
       setLoading(false);
     }
+
+    await Promise.all([postsPromise, topModelsPromise, secondaryPromise]);
   }, [profileUserId, isOwnProfile]);
 
   useEffect(() => {
@@ -641,11 +694,12 @@ export function ProfileScreen({
     setFreezeLiveMediaOnRefresh(true);
     setRefreshing(true);
     try {
-      const [feedData, savedData, followersData, followingData] = await Promise.all([
+      const [feedData, savedData, followersData, followingData, topModelsData] = await Promise.all([
         fetchFeed(0, 50, profileUserId).catch(() => [] as QuestionWithAnswers[]),
         fetchSavedPosts(profileUserId).catch(() => [] as QuestionWithAnswers[]),
         getFollowers(profileUserId).catch(() => [] as Partial<User>[]),
         getFollowing(profileUserId).catch(() => [] as Partial<User>[]),
+        fetchUserTopAiModels(profileUserId, 3).catch(() => [] as UserTopAiModel[]),
         refreshFollowMeta(),
         refreshLeaderboardRanks(),
       ]);
@@ -653,6 +707,7 @@ export function ProfileScreen({
       setSavedPosts(savedData);
       setFollowers(followersData);
       setFollowing(followingData);
+      setTopAiModels(topModelsData);
       const { data } = await supabase.from('users').select('*').eq('id', profileUserId).single();
       if (data) setProfileUser(data as User);
       else if (isOwnProfile && authUserRef.current) setProfileUser(authUserRef.current);
@@ -907,6 +962,8 @@ export function ProfileScreen({
   const initial = displayName[0].toUpperCase();
   const isLiveVideoCover = isVideoCoverUrl(profileBackgroundUri);
   const pauseProfileLiveMedia = !isFocused || freezeLiveMediaOnRefresh;
+
+  const displayedTopAiModels = topAiModels.length > 0 ? topAiModels : fallbackTopAiModels;
 
   const statItems: { label: string; value: number; tab: ProfileTab }[] = [
     { label: 'Posts', value: posts.length, tab: 'posts' },
@@ -1190,6 +1247,31 @@ export function ProfileScreen({
             );
           })}
         </View>
+
+        {displayedTopAiModels.length > 0 ? (
+          <View style={[styles.topAiRow, { paddingHorizontal: Spacing.lg }]}>
+            {displayedTopAiModels.map((item) => (
+              <View
+                key={item.ai_model}
+                style={[
+                  styles.topAiPill,
+                  {
+                    backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.04)',
+                    borderColor: isDark ? 'rgba(255,255,255,0.12)' : colors.borderLight,
+                  },
+                ]}
+              >
+                <AiModelLogo model={item.ai_model} size={15} isDark={isDark} />
+                <Text style={[styles.topAiName, { color: colors.text }]} numberOfLines={1}>
+                  {MODEL_BRAND[item.ai_model] ?? item.ai_model}
+                </Text>
+                <Text style={[styles.topAiCount, { color: colors.textSecondary }]}>
+                  {formatCompactStat(item.usage_count)}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
 
         {/* ── Primary Pill CTA + Secondary Square Icon Actions ── */}
         {isOwnProfile && onEditProfilePress ? (
@@ -2017,6 +2099,31 @@ const styles = StyleSheet.create({
   statLabel: {
     fontSize: FontSize.sm,
     fontWeight: '500',
+  },
+  topAiRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: Spacing.md,
+  },
+  topAiPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: BorderRadius.full,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  topAiName: {
+    fontSize: FontSize.xs,
+    fontWeight: '600',
+  },
+  topAiCount: {
+    fontSize: FontSize.xs,
+    fontWeight: '700',
   },
   tabBar: {
     flexDirection: 'row',

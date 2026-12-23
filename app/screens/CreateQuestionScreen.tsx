@@ -184,7 +184,7 @@ export function CreateQuestionScreen() {
 
   const limit = dailyAiLimit;
   const normalAiRemaining = normalAiQuota.remaining;
-  const usesNormalAiDailyQuota = modelTier === 'normal';
+  const usesNormalAiDailyQuota = !isPremium && modelTier === 'normal';
   const videoUploadEnabled = isPremium || usesNormalAiDailyQuota;
   const hasAnswers = Object.keys(answers).length > 0;
   const selectedModelList = useMemo<AiModelName[]>(
@@ -192,7 +192,10 @@ export function CreateQuestionScreen() {
     [selectedModels],
   );
   const allDone = loadingModels.length === 0 && hasAnswers;
-  const videosRemaining = Math.max(0, dailyVideoLimit - videosUsedToday);
+  const hasExplicitVideoLimit = Number.isFinite(dailyVideoLimit);
+  const videosRemaining = hasExplicitVideoLimit
+    ? Math.max(0, dailyVideoLimit - videosUsedToday)
+    : Infinity;
 
   const hasMedia = imageUri != null || preparedVideo != null;
   const hasCaption = question.trim().length >= 3;
@@ -200,7 +203,13 @@ export function CreateQuestionScreen() {
 
   const quotaBlocked =
     (usesNormalAiDailyQuota && normalAiRemaining <= 0) ||
-    Boolean(preparedVideo && isPremium && modelTier === 'latest' && videosRemaining <= 0) ||
+    Boolean(
+      preparedVideo &&
+        isPremium &&
+        modelTier === 'latest' &&
+        hasExplicitVideoLimit &&
+        videosRemaining <= 0,
+    ) ||
     (isPremium && premiumAiExhausted);
 
   const canSubmit =
@@ -233,7 +242,7 @@ export function CreateQuestionScreen() {
   );
 
   useEffect(() => {
-    if (!isPremium) {
+    if (!isPremium || !Number.isFinite(dailyVideoLimit)) {
       setVideosUsedToday(0);
       return;
     }
@@ -382,7 +391,7 @@ export function CreateQuestionScreen() {
         );
         return;
       }
-    } else if (videosRemaining <= 0) {
+    } else if (hasExplicitVideoLimit && videosRemaining <= 0) {
       Alert.alert(
         'Daily video limit',
         `Your daily video limit is ${dailyVideoLimit} post${dailyVideoLimit === 1 ? '' : 's'}. You can post another tomorrow.`,

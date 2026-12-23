@@ -3,6 +3,7 @@ import * as Device from 'expo-device';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import { supabase } from './supabase';
+import { getActiveChatConversationId } from './activeChatThread';
 
 export type PushNotificationData = {
   notificationId?: string;
@@ -20,13 +21,33 @@ export function configurePushNotificationHandler(): void {
   handlerConfigured = true;
 
   Notifications.setNotificationHandler({
-    handleNotification: async () => ({
-      shouldShowAlert: true,
-      shouldPlaySound: true,
-      shouldSetBadge: true,
-      shouldShowBanner: true,
-      shouldShowList: true,
-    }),
+    handleNotification: async (notification) => {
+      const raw = notification.request.content.data as Record<string, unknown> | undefined;
+      const type = typeof raw?.type === 'string' ? raw.type : undefined;
+      const conversationId =
+        typeof raw?.conversationId === 'string' ? raw.conversationId : undefined;
+      const activeConv = getActiveChatConversationId();
+      const inActiveChat =
+        type === 'message' && Boolean(conversationId) && conversationId === activeConv;
+
+      if (inActiveChat) {
+        return {
+          shouldShowAlert: false,
+          shouldPlaySound: false,
+          shouldSetBadge: false,
+          shouldShowBanner: false,
+          shouldShowList: false,
+        };
+      }
+
+      return {
+        shouldShowAlert: true,
+        shouldPlaySound: true,
+        shouldSetBadge: true,
+        shouldShowBanner: true,
+        shouldShowList: true,
+      };
+    },
   });
 }
 
@@ -45,13 +66,23 @@ export async function registerForPushNotificationsAsync(userId: string): Promise
     return null;
   }
 
-  const { status: existingStatus } = await Notifications.getPermissionsAsync();
-  let finalStatus = existingStatus;
-  if (existingStatus !== 'granted') {
-    const { status } = await Notifications.requestPermissionsAsync();
-    finalStatus = status;
+  const existingPerm = await Notifications.getPermissionsAsync();
+  let granted =
+    existingPerm.status === 'granted' ||
+    existingPerm.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL;
+  if (!granted) {
+    const requested = await Notifications.requestPermissionsAsync({
+      ios: {
+        allowAlert: true,
+        allowBadge: true,
+        allowSound: true,
+      },
+    });
+    granted =
+      requested.status === 'granted' ||
+      requested.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL;
   }
-  if (finalStatus !== 'granted') {
+  if (!granted) {
     console.log('[push] Notification permission not granted.');
     return null;
   }
@@ -70,8 +101,14 @@ export async function registerForPushNotificationsAsync(userId: string): Promise
     return null;
   }
 
-  const { data: tokenData } = await Notifications.getExpoPushTokenAsync({ projectId });
-  const token = tokenData.trim();
+  let token = '';
+  try {
+    const { data: tokenData } = await Notifications.getExpoPushTokenAsync({ projectId });
+    token = tokenData.trim();
+  } catch (err) {
+    console.warn('[push] Could not get Expo push token:', String(err));
+    return null;
+  }
   if (!token) return null;
 
   const platform = Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'unknown';

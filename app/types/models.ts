@@ -199,17 +199,12 @@ export function getEffectiveDailyAiQuestionLimit(
   return user.is_premium ? PREMIUM_TIER_LIMIT : FREE_TIER_LIMIT;
 }
 
-/** Effective daily video post quota (Pro default unless `daily_video_post_limit` is set). */
+/** Effective daily video post quota (`Infinity` for Pro). */
 export function getEffectiveDailyVideoPostLimit(
   user: Pick<User, 'is_premium' | 'daily_video_post_limit'> | null | undefined,
 ): number {
   if (!user?.is_premium) return 0;
-  const o = user.daily_video_post_limit;
-  if (o != null && Number.isFinite(o)) {
-    const n = Math.floor(Number(o));
-    if (n >= 0) return Math.min(n, MAX_DAILY_VIDEO_POST_LIMIT);
-  }
-  return PREMIUM_DAILY_VIDEO_LIMIT;
+  return Infinity;
 }
 
 export interface PremiumFeatureLine {
@@ -228,7 +223,7 @@ export const PREMIUM_FEATURES: PremiumFeatureLine[] = [
   },
   {
     title: 'Video posts in your feed',
-    description: `Up to ${PREMIUM_DAILY_VIDEO_LIMIT} clips per day, ${VIDEO_MAX_DURATION_LABEL} each — with playback in the feed.`,
+    description: `Unlimited clips, ${VIDEO_MAX_DURATION_LABEL} each — with playback in the feed.`,
     icon: 'videocam-outline',
   },
   {

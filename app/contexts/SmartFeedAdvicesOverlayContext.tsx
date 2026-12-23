@@ -1,11 +1,14 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import type { AiAnswer } from '../types/database';
+import type { AiModelName } from '../types/models';
 
 export type SmartFeedAdvicesOverlayProps = {
   id: string;
   postId: string;
   adviceCount: number;
   aiAnswers?: AiAnswer[];
+  initialTab?: 'advice' | 'ai_responses';
+  initialModel?: AiModelName | null;
   blockSiblingPressRef?: React.MutableRefObject<boolean>;
   onUserPress?: (userId: string) => void;
   onClose: () => void;
@@ -42,6 +45,8 @@ export function SmartFeedAdvicesOverlayProvider({
         prev.postId === next.postId &&
         prev.adviceCount === next.adviceCount &&
         prev.aiAnswers === next.aiAnswers &&
+        prev.initialTab === next.initialTab &&
+        prev.initialModel === next.initialModel &&
         prev.blockSiblingPressRef === next.blockSiblingPressRef &&
         prev.onUserPress === next.onUserPress &&
         prev.onClose === next.onClose &&

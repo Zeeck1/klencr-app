@@ -11,6 +11,7 @@ import {
   Platform,
   Modal,
   BackHandler,
+  AppState,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
 } from 'react-native';
@@ -251,10 +252,13 @@ function SmartFeedTypeHeader({
               },
             ]}
           >
-            <BlurView
-              intensity={Platform.OS === 'ios' ? (isDark ? 48 : 58) : 42}
-              tint={isDark ? 'dark' : 'light'}
-              style={styles.segmentBlur}
+            <View
+              style={[
+                styles.segmentBlur,
+                {
+                  backgroundColor: isDark ? 'rgba(18,18,28,0.78)' : 'rgba(255,255,255,0.86)',
+                },
+              ]}
             >
               <View style={styles.segmentTrack}>
                 {allInOneFeed ? (
@@ -353,7 +357,7 @@ function SmartFeedTypeHeader({
                   })
                 )}
               </View>
-            </BlurView>
+            </View>
           </View>
         </View>
 
@@ -592,10 +596,19 @@ export function SmartFeedScreen({
 
   const lastAppliedPostFocusAtRef = useRef(0);
 
-  /** Video post ids within the live-player window (active card ± 1). */
+  const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      setIsAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  /** Video post ids within the live-player window (active card + next card only to reduce thermal load). */
   const mountIdsAroundIndex = useCallback((index: number): string[] => {
     const ids: string[] = [];
-    for (let i = Math.max(0, index - 1); i <= index + 1 && i < listDataRef.current.length; i++) {
+    for (let i = Math.max(0, index); i <= index + 1 && i < listDataRef.current.length; i++) {
       const entry = listDataRef.current[i];
       if (entry?.video_url) ids.push(entry.id);
     }
@@ -1137,11 +1150,11 @@ export function SmartFeedScreen({
     activeVideoPostIdRef.current = activeVideoPostId;
     updateSmartFeedVideoStore({
       activePostId: activeVideoPostId,
-      playbackEnabled: isTabFocused && !gridActive && !drawerOpen,
+      playbackEnabled: isAppActive && isTabFocused && !gridActive && !drawerOpen,
       videoResume,
-      mountPostIds: mountIdsAroundIndex(activeIndexRef.current),
+      mountPostIds: isAppActive ? mountIdsAroundIndex(activeIndexRef.current) : [],
     });
-  }, [activeVideoPostId, isTabFocused, gridActive, drawerOpen, videoResume, activeIndex, listData, mountIdsAroundIndex]);
+  }, [activeVideoPostId, isAppActive, isTabFocused, gridActive, drawerOpen, videoResume, activeIndex, listData, mountIdsAroundIndex]);
 
   const renderSlide = useCallback(
     ({ item, index }: { item: QuestionWithAnswers; index: number }) => (

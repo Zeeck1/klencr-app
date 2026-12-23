@@ -53,9 +53,35 @@ async function generateThumb(sourceUri: string): Promise<string | null> {
   return null;
 }
 
-/** Extract a poster frame from a local video file (upload / AI vision). */
+/** Extract a poster frame from a local or remote video file (upload / AI vision). */
 export async function generateLocalVideoThumbnail(localVideoUri: string): Promise<string | null> {
   if (!localVideoUri) return null;
+  if (/^https?:\/\//i.test(localVideoUri)) {
+    const cached = await readCachedThumb(localVideoUri);
+    if (cached) return cached;
+    try {
+      await prefetchVideo(localVideoUri);
+    } catch {
+      /* best-effort prefetch */
+    }
+    const localVideo = getLocalUri(localVideoUri);
+    let generated = await generateThumb(localVideo);
+    if (!generated && localVideo !== localVideoUri) {
+      generated = await generateThumb(localVideoUri);
+    }
+    if (generated) {
+      try {
+        await ensureCacheDir();
+        const dest = `${THUMB_CACHE_DIR}${cacheFilename(localVideoUri)}`;
+        await FileSystem.copyAsync({ from: generated, to: dest });
+        thumbUriCache.set(localVideoUri, dest);
+        return dest;
+      } catch {
+        return generated;
+      }
+    }
+    return null;
+  }
   return generateThumb(localVideoUri);
 }
 

@@ -27,6 +27,7 @@ import {
 import { fetchAiAnswerReactions, toggleAiAnswerReaction } from '../lib/api';
 import { supabase } from '../lib/supabase';
 import { Spacing, FontSize, BorderRadius } from '../constants/theme';
+import { triggerSelectionHaptic } from '../lib/haptics';
 import { prepareAiResponseText, resolveAiAnswerDisplay } from '../lib/decodeHtmlEntities';
 import { setSmartFeedPagerLocked } from '../lib/smartFeedPagerLock';
 
@@ -154,6 +155,7 @@ function SmartFeedAiResponsesComponent({
 
   const handleToggleAiReaction = useCallback(
     async (answerId: string, type: ReactionType) => {
+      triggerSelectionHaptic();
       const current = aiReactionsMap[answerId] ?? {
         counts: { funny: 0, smart: 0, god: 0 },
         userReaction: null,
@@ -280,6 +282,7 @@ function SmartFeedAiResponsesComponent({
 
   const onNavPress = useCallback(
     (model: AiModelName) => {
+      triggerSelectionHaptic();
       swipeTranslateX.value = 0;
       swipeOpacity.value = 1;
       if (embedded) {
@@ -656,12 +659,14 @@ function SmartFeedAiResponsesComponent({
                       borderColor: isDark
                         ? 'rgba(255, 255, 255, 0.28)'
                         : accent + '55',
+                      borderWidth: 1,
                       shadowColor: accent,
                     },
                   ]
                 : {
-                    backgroundColor: idleChipBackground,
+                    backgroundColor: 'transparent',
                     borderColor: 'transparent',
+                    borderWidth: 0,
                   },
             ]}
           >
@@ -763,7 +768,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.sm,
     paddingVertical: 6,
     borderRadius: BorderRadius.full,
-    borderWidth: 1,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
     minWidth: 0,
   },
   pillChipCompact: {

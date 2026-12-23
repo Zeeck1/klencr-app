@@ -32,6 +32,8 @@ type SmartFeedVideoStore = {
   streamSuspended: boolean;
   /** Shared mute preference across Smart Feed video cards (persists as you swipe). */
   muted: boolean;
+  /** Shared clean-view state across all Smart Feed photo cards (persists as you swipe). */
+  photoCleanMode: boolean;
 };
 
 let store: SmartFeedVideoStore = {
@@ -41,10 +43,12 @@ let store: SmartFeedVideoStore = {
   mountPostIds: [],
   streamSuspended: false,
   muted: false,
+  photoCleanMode: false,
 };
 
 const listeners = new Set<() => void>();
 const heroRects = new Map<string, SmartFeedHeroRect>();
+const heroAspects = new Map<string, number>();
 const firstFrameListeners = new Map<string, Set<() => void>>();
 const readyCardPostIds = new Set<string>();
 
@@ -81,6 +85,7 @@ export function updateSmartFeedVideoStore(partial: Partial<SmartFeedVideoStore>)
     next.videoResume === store.videoResume &&
     next.streamSuspended === store.streamSuspended &&
     next.muted === store.muted &&
+    next.photoCleanMode === store.photoCleanMode &&
     sameIds(next.mountPostIds, store.mountPostIds)
   ) {
     return;
@@ -95,6 +100,17 @@ export function setSmartFeedHeroRect(postId: string, rect: SmartFeedHeroRect): v
 
 export function getSmartFeedHeroRect(postId: string): SmartFeedHeroRect | null {
   return heroRects.get(postId) ?? null;
+}
+
+export function setSmartFeedHeroAspect(uri: string, aspect: number): void {
+  if (uri && Number.isFinite(aspect) && aspect > 0.05) {
+    heroAspects.set(uri, aspect);
+  }
+}
+
+export function getSmartFeedHeroAspect(uri?: string | null): number | undefined {
+  if (!uri) return undefined;
+  return heroAspects.get(uri);
 }
 
 export function subscribeSmartFeedCardFirstFrame(postId: string, listener: () => void): () => void {
@@ -224,6 +240,20 @@ export function useSmartFeedVideoResume(postId: string): SmartFeedVideoResume | 
     },
     () => null,
   );
+}
+
+export function useSmartFeedPhotoCleanMode(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => store.photoCleanMode,
+    () => false,
+  );
+}
+
+export function toggleSmartFeedPhotoCleanMode(): boolean {
+  const next = !store.photoCleanMode;
+  updateSmartFeedVideoStore({ photoCleanMode: next });
+  return next;
 }
 
 /** @deprecated Provider removed — SmartFeedScreen syncs via updateSmartFeedVideoStore. */

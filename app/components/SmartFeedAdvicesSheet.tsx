@@ -25,6 +25,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { SmartFeedAdvices } from './SmartFeedAdvices';
 import { useTheme } from '../contexts/ThemeContext';
+import { triggerLightHaptic } from '../lib/haptics';
 import { useSmartFeedAdvicesOverlayHost } from '../contexts/SmartFeedAdvicesOverlayContext';
 import { BorderRadius, Spacing } from '../constants/theme';
 import type { AiAnswer } from '../types/database';
@@ -85,6 +86,7 @@ function SmartFeedAdvicesSheetBody({
     const sessionKey = `${postId}:${host}`;
     if (openSessionRef.current === sessionKey) return;
     openSessionRef.current = sessionKey;
+    triggerLightHaptic();
 
     closingRef.current = false;
     scrollOffsetY.value = 0;
@@ -329,6 +331,8 @@ function SmartFeedAdvicesSheetComponent(props: SmartFeedAdvicesSheetProps) {
     postId,
     adviceCount,
     aiAnswers,
+    initialTab,
+    initialModel,
     blockSiblingPressRef,
     onUserPress,
     onClose,
@@ -345,6 +349,8 @@ function SmartFeedAdvicesSheetComponent(props: SmartFeedAdvicesSheetProps) {
         postId,
         adviceCount,
         aiAnswers,
+        initialTab,
+        initialModel,
         blockSiblingPressRef,
         onUserPress,
         onClose,
@@ -357,6 +363,8 @@ function SmartFeedAdvicesSheetComponent(props: SmartFeedAdvicesSheetProps) {
     adviceCount,
     aiAnswers,
     blockSiblingPressRef,
+    initialModel,
+    initialTab,
     instanceId,
     maxHeightRatio,
     onClose,

@@ -14,7 +14,10 @@ import {
   PanResponder,
   Animated,
   BackHandler,
+  Share,
 } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Reanimated, {
   runOnJS,
@@ -28,6 +31,7 @@ import { Image } from 'expo-image';
 import { VideoView, type VideoPlayer } from 'expo-video';
 import { ResizeMode } from '../lib/expoAvCompat';
 import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
+import { triggerSelectionHaptic } from '../lib/haptics';
 import { BlurView } from 'expo-blur';
 
 import { fetchPostById, setPostReactionsHidden, fetchAiAnswerReactions } from '../lib/api';
@@ -38,7 +42,8 @@ import {
   buildCachedSmartFeedVideoSource,
   useSharedVideoPlayer,
 } from '../lib/sharedVideoPlayerPool';
-import { subscribePostReactionChanged, type PostReactionPatch } from '../lib/postActions';
+import { getPostShareUrl, subscribePostReactionChanged, type PostReactionPatch } from '../lib/postActions';
+import type { MainTabParamList } from '../navigation/types';
 import { decodeHtmlEntities, normalizeTextContent, prepareAiResponseText, resolveAiAnswerDisplay } from '../lib/decodeHtmlEntities';
 import { textExceedsLineLimit } from '../lib/textOverflow';
 import { useTheme } from '../contexts/ThemeContext';
@@ -408,6 +413,7 @@ export function VideoScrollPage({
   onUserPress,
   onOpenComments,
   onOpenAiResponses,
+  onDismissFullView,
   onPostUpdated,
   onDeleted,
   onAuthorBlocked,
@@ -440,6 +446,7 @@ export function VideoScrollPage({
   onUserPress: (userId: string) => void;
   onOpenComments: () => void;
   onOpenAiResponses?: (model?: AiModelName) => void;
+  onDismissFullView?: () => void;
   onPostUpdated: (post: QuestionWithAnswers) => void;
   onDeleted?: (postId: string) => void;
   onAuthorBlocked?: (authorId: string) => void;
@@ -467,6 +474,7 @@ export function VideoScrollPage({
   }) => void;
 }) {
   const { colors } = useTheme();
+  const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   // Acquire the exact same shared VideoPlayer used by SmartFeedVideoHero — instant zero-lag handoff!
   const sharedPlayer = useSharedVideoPlayer(shouldMountPlayer ? post.video_url : null, {
     muted: false,
@@ -499,7 +507,7 @@ export function VideoScrollPage({
   const progressBarWidthRef = useRef(0);
   const isScrubbingRef = useRef(false);
   const suppressNextVideoTapRef = useRef(false);
-  const progressBarFade = useRef(new Animated.Value(0)).current;
+  const progressBarSV = useSharedValue(0);
   const hideProgressControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const playbackPositionMsRef = useRef(playbackPositionMs);
   const [postMenuVisible, setPostMenuVisible] = useState(false);
@@ -708,35 +716,27 @@ export function VideoScrollPage({
   }, []);
 
   const fadeProgressBar = useCallback(
-    (toValue: number, onComplete?: () => void) => {
-      progressBarFade.stopAnimation();
-      Animated.timing(progressBarFade, {
-        toValue,
+    (toValue: number) => {
+      progressBarSV.value = withTiming(toValue, {
         duration: toValue === 0 ? PROGRESS_BAR_FADE_OUT_MS : PROGRESS_BAR_FADE_IN_MS,
-        useNativeDriver: false,
-      }).start(({ finished }) => {
-        if (finished) onComplete?.();
       });
     },
-    [progressBarFade],
+    [progressBarSV],
   );
 
-  const progressBarSlotHeight = progressBarFade.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, PROGRESS_BAR_SLOT_HEIGHT],
-  });
+  const progressBarSlotAnimatedStyle = useAnimatedStyle(() => ({
+    height: progressBarSV.value * PROGRESS_BAR_SLOT_HEIGHT,
+    opacity: progressBarSV.value,
+  }));
 
   const scheduleHideProgressControls = useCallback(() => {
     clearHideProgressControlsTimer();
     setProgressControlsVisible(true);
-    fadeProgressBar(1);
     hideProgressControlsTimerRef.current = setTimeout(() => {
-      fadeProgressBar(0, () => {
-        setProgressControlsVisible(false);
-      });
       hideProgressControlsTimerRef.current = null;
+      setProgressControlsVisible(false);
     }, PROGRESS_BAR_AUTO_HIDE_MS);
-  }, [clearHideProgressControlsTimer, fadeProgressBar]);
+  }, [clearHideProgressControlsTimer]);
 
   const scrubSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -765,10 +765,9 @@ export function VideoScrollPage({
       setIsScrubbing(true);
       clearHideProgressControlsTimer();
       setProgressControlsVisible(true);
-      fadeProgressBar(1);
       seekToProgress(progressFromLocationX(locationX));
     },
-    [clearHideProgressControlsTimer, fadeProgressBar, progressFromLocationX, seekToProgress, setProgressScrubLock],
+    [clearHideProgressControlsTimer, progressFromLocationX, seekToProgress, setProgressScrubLock],
   );
 
   const handleProgressMove = useCallback(
@@ -795,13 +794,11 @@ export function VideoScrollPage({
     if (paused || isFastForwarding) {
       clearHideProgressControlsTimer();
       setProgressControlsVisible(false);
-      if (paused) fadeProgressBar(1);
       return;
     }
     scheduleHideProgressControls();
   }, [
     clearHideProgressControlsTimer,
-    fadeProgressBar,
     isFastForwarding,
     paused,
     scheduleHideProgressControls,
@@ -832,15 +829,41 @@ export function VideoScrollPage({
     !!post.user_saved,
   );
 
+  const handleSharePost = useCallback(async () => {
+    triggerSelectionHaptic();
+    const url = getPostShareUrl(post.id);
+    const message = caption ? `${caption}\n\n${url}` : url;
+    try {
+      await Share.share(Platform.OS === 'ios' ? { message, url } : { message });
+    } catch {
+      /* user cancelled or share unavailable */
+    }
+  }, [caption, post.id]);
+
+  const handleSendToAiStudio = useCallback(() => {
+    triggerSelectionHaptic();
+    onDismissFullView?.();
+    navigation.navigate('AIStudio', {
+      prefillVideoUrl: post.video_url ?? undefined,
+      prefillVideoThumbnailUrl: post.video_thumbnail_url ?? null,
+      prefillVideoDurationSec: post.video_duration_sec ?? null,
+      prefillText: caption || undefined,
+      sourceAuthorName: post.user?.display_name ?? 'User',
+      sourceAuthorAvatarUrl: post.user?.avatar_url ?? null,
+      sourcePost: post,
+      prefillNonce: Date.now(),
+    });
+  }, [caption, navigation, onDismissFullView, post]);
+
   const handleSavePress = useCallback(async () => {
     if (saveBusy) return;
     const wasSaved = userSaved;
+    onPostUpdated({ ...post, user_saved: !wasSaved });
+    if (!wasSaved) showAddedToCollectionsToast();
     try {
       await toggleSave();
-      onPostUpdated({ ...post, user_saved: !wasSaved });
-      if (!wasSaved) showAddedToCollectionsToast();
     } catch {
-      /* hook reverts optimistic state */
+      onPostUpdated({ ...post, user_saved: wasSaved });
     }
   }, [saveBusy, toggleSave, userSaved, onPostUpdated, post]);
 
@@ -987,7 +1010,7 @@ export function VideoScrollPage({
     setIsScrubbing(false);
     setProgressControlsVisible(false);
     clearHideProgressControlsTimer();
-    progressBarFade.setValue(0);
+    progressBarSV.value = 0;
     setProgressScrubLock(false);
     setReactionsHidden(!!post.reactions_hidden);
     setCleanFullscreen(false);
@@ -1000,7 +1023,7 @@ export function VideoScrollPage({
     post.reactions_hidden,
     sharedPlayer,
     clearHideProgressControlsTimer,
-    progressBarFade,
+    progressBarSV,
     setProgressScrubLock,
     cleanFullscreenSV,
     pinchScaleSV,
@@ -1010,7 +1033,7 @@ export function VideoScrollPage({
 
   useEffect(() => {
     if (!progressBarEligible) {
-      progressBarFade.setValue(0);
+      progressBarSV.value = 0;
       return;
     }
     if (progressBarEngaged) {
@@ -1018,7 +1041,7 @@ export function VideoScrollPage({
     } else {
       fadeProgressBar(0);
     }
-  }, [fadeProgressBar, progressBarEligible, progressBarEngaged, progressBarFade]);
+  }, [fadeProgressBar, progressBarEligible, progressBarEngaged, progressBarSV]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -1034,9 +1057,9 @@ export function VideoScrollPage({
     setIsScrubbing(false);
     setProgressControlsVisible(false);
     clearHideProgressControlsTimer();
-    progressBarFade.setValue(0);
+    progressBarSV.value = 0;
     setProgressScrubLock(false);
-  }, [isActive, clearHideProgressControlsTimer, progressBarFade, setProgressScrubLock]);
+  }, [isActive, clearHideProgressControlsTimer, progressBarSV, setProgressScrubLock]);
 
   useEffect(() => {
     setAiExpanded(false);
@@ -1064,7 +1087,7 @@ export function VideoScrollPage({
       sharedPlayer.muted = false;
       sharedPlayer.preservesPitch = true;
       sharedPlayer.playbackRate = NORMAL_PLAYBACK_RATE;
-      sharedPlayer.timeUpdateEventInterval = shouldPlayRef.current ? 0.25 : 0;
+      sharedPlayer.timeUpdateEventInterval = 0;
       if (sharedPlayer.status === 'readyToPlay') {
         setReady(true);
         applyNaturalSize(readPlayerNaturalSize(sharedPlayer));
@@ -1087,13 +1110,13 @@ export function VideoScrollPage({
     };
   }, [sharedPlayer, applyNaturalSize]);
 
-  // Play/pause & timeUpdate interval sync
+  // Play/pause & timeUpdate interval sync (only poll 4Hz timeUpdate when the scrubber bar is visible)
   useEffect(() => {
     if (!sharedPlayer) return;
     safelyPlayer(() => {
       if (shouldPlay) {
         const wasPlaying = sharedPlayer.playing;
-        sharedPlayer.timeUpdateEventInterval = 0.25;
+        sharedPlayer.timeUpdateEventInterval = progressBarEngaged ? 0.25 : 0;
         if (!wasPlaying) {
           void configureVideoAudioMode().catch(() => { });
           sharedPlayer.play();
@@ -1105,7 +1128,7 @@ export function VideoScrollPage({
         sharedPlayer.timeUpdateEventInterval = 0;
       }
     });
-  }, [sharedPlayer, shouldPlay, suppressPauseOnBlur, paused]);
+  }, [sharedPlayer, shouldPlay, suppressPauseOnBlur, paused, progressBarEngaged]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -1161,7 +1184,6 @@ export function VideoScrollPage({
       }
       clearHideProgressControlsTimer();
       setProgressControlsVisible(false);
-      fadeProgressBar(1);
       setFastForwardSide(side);
       setIsFastForwarding(true);
       applyPlaybackRate(FAST_PLAYBACK_RATE);
@@ -1169,7 +1191,7 @@ export function VideoScrollPage({
         if (!sharedPlayer.playing) sharedPlayer.play();
       });
     },
-    [applyPlaybackRate, clearHideProgressControlsTimer, fadeProgressBar, ready, sharedPlayer, videoError],
+    [applyPlaybackRate, clearHideProgressControlsTimer, ready, sharedPlayer, videoError],
   );
 
   const stopFastForward = useCallback(() => {
@@ -1183,77 +1205,78 @@ export function VideoScrollPage({
     }
   }, [applyPlaybackRate, scheduleHideProgressControls]);
 
-  const makeSpeedHoldPanResponder = useCallback(
+  const handleSpeedHoldStart = useCallback(
     (side: 'left' | 'right') => {
-      let holdTimer: ReturnType<typeof setTimeout> | null = null;
-      let holdActivated = false;
-
-      const clearTimer = () => {
-        if (holdTimer) {
-          clearTimeout(holdTimer);
-          holdTimer = null;
-        }
-      };
-
-      return PanResponder.create({
-        onStartShouldSetPanResponder: () => !isScrubbingRef.current,
-        onPanResponderGrant: () => {
-          clearTimer();
-          holdActivated = false;
-          if (pausedRef.current) return;
-          holdTimer = setTimeout(() => {
-            if (pausedRef.current) return;
-            holdActivated = true;
-            startFastForward(side);
-          }, 200);
-        },
-        onPanResponderMove: (_e, gs) => {
-          if (!holdActivated) {
-            if (Math.abs(gs.dx) > 14 || Math.abs(gs.dy) > 14) {
-              clearTimer();
-            }
-            return;
-          }
-          const swipedToCenter = side === 'right' ? gs.dx < -36 : gs.dx > 36;
-          if (swipedToCenter && !isFastForwardLockedRef.current) {
-            isFastForwardLockedRef.current = true;
-            setIsFastForwardLocked(true);
-          }
-        },
-        onPanResponderRelease: (_e, gs) => {
-          clearTimer();
-          if (holdActivated) {
-            holdActivated = false;
-            if (!isFastForwardLockedRef.current) {
-              stopFastForward();
-            }
-            return;
-          }
-          if (Math.abs(gs.dx) < 10 && Math.abs(gs.dy) < 10) {
-            handleVideoTapRef.current?.();
-          }
-        },
-        onPanResponderTerminate: () => {
-          clearTimer();
-          if (holdActivated) {
-            holdActivated = false;
-            if (!isFastForwardLockedRef.current) {
-              stopFastForward();
-            }
-          }
-        },
-      });
+      if (isScrubbingRef.current || pausedRef.current) return;
+      onProgressScrubLockChange?.(true);
+      startFastForward(side);
     },
-    [startFastForward, stopFastForward],
+    [onProgressScrubLockChange, startFastForward],
   );
 
-  const rightSpeedHoldPan = useMemo(
-    () => makeSpeedHoldPanResponder('right'),
-    [makeSpeedHoldPanResponder],
+  const handleSpeedHoldLock = useCallback(() => {
+    if (!isFastForwardLockedRef.current) {
+      isFastForwardLockedRef.current = true;
+      setIsFastForwardLocked(true);
+    }
+  }, []);
+
+  const handleSpeedHoldEnd = useCallback(() => {
+    onProgressScrubLockChange?.(false);
+    if (!isFastForwardLockedRef.current) {
+      stopFastForward();
+    }
+  }, [onProgressScrubLockChange, stopFastForward]);
+
+  const handleSpeedZoneTap = useCallback(() => {
+    if (isScrubbingRef.current) return;
+    handleVideoTapRef.current?.();
+  }, []);
+
+  const makeSpeedHoldGesture = useCallback(
+    (side: 'left' | 'right') => {
+      const holdPan = Gesture.Pan()
+        .enabled(!isScrubbing)
+        .maxPointers(1)
+        .activateAfterLongPress(200)
+        .onStart(() => {
+          'worklet';
+          runOnJS(handleSpeedHoldStart)(side);
+        })
+        .onUpdate((e) => {
+          'worklet';
+          const swipedToCenter = side === 'right' ? e.translationX < -36 : e.translationX > 36;
+          if (swipedToCenter) {
+            runOnJS(handleSpeedHoldLock)();
+          }
+        })
+        .onFinalize(() => {
+          'worklet';
+          runOnJS(handleSpeedHoldEnd)();
+        });
+
+      const tap = Gesture.Tap()
+        .enabled(!isScrubbing)
+        .maxDistance(12)
+        .onEnd((_e, success) => {
+          'worklet';
+          if (success) {
+            runOnJS(handleSpeedZoneTap)();
+          }
+        });
+
+      return Gesture.Exclusive(holdPan, tap);
+    },
+    [handleSpeedHoldEnd, handleSpeedHoldLock, handleSpeedHoldStart, handleSpeedZoneTap, isScrubbing],
   );
-  const leftSpeedHoldPan = useMemo(
-    () => makeSpeedHoldPanResponder('left'),
-    [makeSpeedHoldPanResponder],
+
+  const rightSpeedHoldGesture = useMemo(
+    () => makeSpeedHoldGesture('right'),
+    [makeSpeedHoldGesture],
+  );
+  const leftSpeedHoldGesture = useMemo(
+    () => makeSpeedHoldGesture('left'),
+    [makeSpeedHoldGesture],
   );
 
   const seekedRef = useRef(false);
@@ -1425,25 +1448,31 @@ export function VideoScrollPage({
     }
     if (paused) {
       clearHideProgressControlsTimer();
-      setProgressControlsVisible(true);
-      fadeProgressBar(1);
+      setProgressControlsVisible(false);
       setPaused(false);
-      scheduleHideProgressControls();
       return;
     }
     clearHideProgressControlsTimer();
     setProgressControlsVisible(false);
-    fadeProgressBar(1);
+    if (sharedPlayer) {
+      safelyPlayer(() => {
+        if (sharedPlayer.duration > 0) {
+          setPlaybackDurationMs(Math.round(sharedPlayer.duration * 1000));
+        }
+        const curMs = Math.max(0, Math.round((sharedPlayer.currentTime ?? 0) * 1000));
+        setPlaybackPositionMs(curMs);
+        playbackPositionMsRef.current = curMs;
+      });
+    }
     setPaused(true);
   }, [
     cleanFullscreen,
     clearHideProgressControlsTimer,
-    fadeProgressBar,
     isActive,
     isFocused,
     paused,
-    scheduleHideProgressControls,
     setCleanFullscreenMode,
+    sharedPlayer,
     videoError,
   ]);
 
@@ -2002,49 +2031,51 @@ export function VideoScrollPage({
         </Reanimated.View>
 
         <>
-          <View
-            style={[
-              styles.speedHoldZoneLeft,
-              {
-                width: speedHoldEdgeWidth,
-                height: pageHeight,
-              },
-            ]}
-            pointerEvents={isScrubbing ? 'none' : 'auto'}
-            {...leftSpeedHoldPan.panHandlers}
-            accessibilityRole="button"
-            accessibilityLabel="Hold to play faster"
-          >
-            {isFastForwarding && fastForwardSide === 'left' && !isFastForwardLocked ? (
-              <View style={styles.speedHoldHintLeft} pointerEvents="none">
-                <View style={styles.speedHoldBadge}>
-                  <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
+          <GestureDetector gesture={leftSpeedHoldGesture}>
+            <View
+              style={[
+                styles.speedHoldZoneLeft,
+                {
+                  width: speedHoldEdgeWidth,
+                  height: pageHeight,
+                },
+              ]}
+              pointerEvents={isScrubbing ? 'none' : 'auto'}
+              accessibilityRole="button"
+              accessibilityLabel="Hold to play faster"
+            >
+              {isFastForwarding && fastForwardSide === 'left' && !isFastForwardLocked ? (
+                <View style={styles.speedHoldHintLeft} pointerEvents="none">
+                  <View style={styles.speedHoldBadge}>
+                    <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
+                  </View>
                 </View>
-              </View>
-            ) : null}
-          </View>
+              ) : null}
+            </View>
+          </GestureDetector>
 
-          <View
-            style={[
-              styles.speedHoldZone,
-              {
-                width: speedHoldEdgeWidth,
-                height: pageHeight,
-              },
-            ]}
-            pointerEvents={isScrubbing ? 'none' : 'auto'}
-            {...rightSpeedHoldPan.panHandlers}
-            accessibilityRole="button"
-            accessibilityLabel="Hold to play faster"
-          >
-            {isFastForwarding && fastForwardSide === 'right' && !isFastForwardLocked ? (
-              <View style={styles.speedHoldHint} pointerEvents="none">
-                <View style={styles.speedHoldBadge}>
-                  <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
+          <GestureDetector gesture={rightSpeedHoldGesture}>
+            <View
+              style={[
+                styles.speedHoldZone,
+                {
+                  width: speedHoldEdgeWidth,
+                  height: pageHeight,
+                },
+              ]}
+              pointerEvents={isScrubbing ? 'none' : 'auto'}
+              accessibilityRole="button"
+              accessibilityLabel="Hold to play faster"
+            >
+              {isFastForwarding && fastForwardSide === 'right' && !isFastForwardLocked ? (
+                <View style={styles.speedHoldHint} pointerEvents="none">
+                  <View style={styles.speedHoldBadge}>
+                    <Text style={styles.speedHoldBadgeText}>{FAST_PLAYBACK_RATE}x</Text>
+                  </View>
                 </View>
-              </View>
-            ) : null}
-          </View>
+              ) : null}
+            </View>
+          </GestureDetector>
         </>
 
         {isFastForwardLocked ? (
@@ -2167,13 +2198,10 @@ export function VideoScrollPage({
               </View>
 
               {progressBarEligible ? (
-                <Animated.View
+                <Reanimated.View
                   style={[
                     styles.videoProgressSlot,
-                    {
-                      height: progressBarSlotHeight,
-                      opacity: progressBarFade,
-                    },
+                    progressBarSlotAnimatedStyle,
                   ]}
                   pointerEvents={progressBarEngaged ? 'auto' : 'none'}
                 >
@@ -2210,26 +2238,45 @@ export function VideoScrollPage({
                       </View>
                     </View>
                   </GestureDetector>
-                </Animated.View>
+                </Reanimated.View>
               ) : null}
 
               <View
-                style={[
-                  styles.bottomControlDock,
-                  { gap: controlDockGap },
-                ]}
+                style={styles.bottomControlDock}
                 pointerEvents={isScrubbing ? 'none' : 'auto'}
               >
-                <View style={[styles.reactionDock, { maxWidth: reactionMaxWidth }]}>
+                <View style={styles.reactionDock}>
                   <ReactionBar
                     postId={post.id}
                     counts={post.reaction_counts}
                     userReaction={post.user_reaction}
-                    variant="dark"
+                    variant="circle"
+                    darkSurface
                   />
                 </View>
 
-                <View style={[styles.bottomActionGroup, { gap: actionGroupGap }]}>
+                <View style={[styles.bottomActionGroup, { gap: 6 }]}>
+                  <TouchableOpacity
+                    style={styles.bottomAction}
+                    onPress={handleSendToAiStudio}
+                    activeOpacity={0.88}
+                    accessibilityLabel="Send to AI Studio"
+                    accessibilityRole="button"
+                  >
+                    <View
+                      style={[
+                        styles.bottomIconButton,
+                        {
+                          width: 40,
+                          height: 40,
+                          borderRadius: 20,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="sparkles-outline" size={20} color="#fff" />
+                    </View>
+                  </TouchableOpacity>
+
                   <TouchableOpacity
                     style={styles.bottomAction}
                     onPress={onOpenComments}
@@ -2240,15 +2287,14 @@ export function VideoScrollPage({
                     <View
                       style={[
                         styles.bottomIconButton,
-                        showAdviceBadge ? styles.railGlassBtnActive : null,
                         {
-                          width: actionSize,
-                          height: actionSize,
-                          borderRadius: actionSize / 2,
+                          width: 40,
+                          height: 40,
+                          borderRadius: 20,
                         },
                       ]}
                     >
-                      <Ionicons name="chatbubble-ellipses" size={actionIconSize} color="#fff" />
+                      <Ionicons name="chatbubble-ellipses-outline" size={20} color="#fff" />
                       {showAdviceBadge ? (
                         <View style={styles.railCountBadge}>
                           <Text style={styles.railCountBadgeText}>
@@ -2273,18 +2319,38 @@ export function VideoScrollPage({
                         styles.bottomIconButton,
                         userSaved ? styles.bottomSaveBtnActive : null,
                         {
-                          width: actionSize,
-                          height: actionSize,
-                          borderRadius: actionSize / 2,
-                          opacity: saveBusy ? 0.6 : 1,
+                          width: 40,
+                          height: 40,
+                          borderRadius: 20,
                         },
                       ]}
                     >
                       <Ionicons
                         name={userSaved ? 'bookmark' : 'bookmark-outline'}
-                        size={actionIconSize}
+                        size={20}
                         color="#fff"
                       />
+                    </View>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.bottomAction}
+                    onPress={() => void handleSharePost()}
+                    activeOpacity={0.88}
+                    accessibilityLabel="Share post"
+                    accessibilityRole="button"
+                  >
+                    <View
+                      style={[
+                        styles.bottomIconButton,
+                        {
+                          width: 40,
+                          height: 40,
+                          borderRadius: 20,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="arrow-redo-outline" size={20} color="#fff" />
                     </View>
                   </TouchableOpacity>
                 </View>
@@ -2298,7 +2364,7 @@ export function VideoScrollPage({
                     gap: actionGroupGap,
                     bottom:
                       bottomPadding +
-                      actionSize +
+                      40 +
                       14 +
                       (progressBarEngaged ? PROGRESS_BAR_SLOT_HEIGHT : 0),
                     right: Spacing.md,
@@ -2312,14 +2378,21 @@ export function VideoScrollPage({
                     <TouchableOpacity
                       key={ans.id || ans.model_name}
                       style={styles.bottomAction}
-                      onPress={() => (onOpenAiResponses ? onOpenAiResponses(ans.model_name) : onOpenComments())}
+                      onPress={() => {
+                        triggerSelectionHaptic();
+                        if (onOpenAiResponses) {
+                          onOpenAiResponses(ans.model_name);
+                        } else {
+                          onOpenComments();
+                        }
+                      }}
                       activeOpacity={0.88}
                       accessibilityRole="button"
                       accessibilityLabel={`View ${MODEL_BRAND[ans.model_name]} AI response, ${totalReacts} reactions`}
                     >
                       <View
                         style={[
-                          styles.bottomIconButton,
+                          styles.aiRailIcon,
                           {
                             width: actionSize,
                             height: actionSize,
@@ -2800,6 +2873,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     alignItems: 'center',
     zIndex: 4,
+  },
+  aiRailIcon: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'visible',
   },
   surprisedAboveCaption: {
     marginTop: 4,

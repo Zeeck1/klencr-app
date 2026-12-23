@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { AppState, type AppStateStatus } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import {
   parsePushNotificationData,
@@ -27,12 +28,27 @@ export function usePushNotifications(userId: string | undefined): void {
     if (!userId) return;
 
     let cancelled = false;
-    void registerForPushNotificationsAsync(userId).then((token) => {
-      if (cancelled || !token) return;
+    let registeredToken: string | null = null;
+
+    const tryRegister = () => {
+      if (cancelled || registeredToken) return;
+      void registerForPushNotificationsAsync(userId).then((token) => {
+        if (cancelled || !token) return;
+        registeredToken = token;
+      });
+    };
+
+    tryRegister();
+
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      if (nextState === 'active') {
+        tryRegister();
+      }
     });
 
     return () => {
       cancelled = true;
+      sub.remove();
     };
   }, [userId]);
 

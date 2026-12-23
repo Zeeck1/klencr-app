@@ -100,6 +100,13 @@ export function FloatingTabBar({ state, descriptors, navigation }: BottomTabBarP
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
 
+  const openCreateQuestion = useCallback(() => {
+    const parent = navigation.getParent();
+    if (parent) {
+      parent.navigate('CreateQuestion');
+    }
+  }, [navigation]);
+
   const focusedRoute = state.routes[state.index];
   const focusedOptions = descriptors[focusedRoute.key].options;
   const mergedBarStyle = flattenStyle(focusedOptions.tabBarStyle);
@@ -113,13 +120,6 @@ export function FloatingTabBar({ state, descriptors, navigation }: BottomTabBarP
   const bottomPad = insets.bottom > 0 ? Math.max(insets.bottom - 6, 4) : 2;
 
   const routeByName = Object.fromEntries(state.routes.map((r) => [r.name, r]));
-
-  const openCreateQuestion = useCallback(() => {
-    const parent = navigation.getParent();
-    if (parent) {
-      parent.navigate('CreateQuestion');
-    }
-  }, [navigation]);
 
   const renderTab = (name: string) => {
     const route = routeByName[name];

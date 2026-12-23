@@ -12,9 +12,20 @@ export function aiStudioActiveSessionKey(userId: string) {
 }
 
 export function deriveSessionTitle(turns: AIStudioTurn[]): string {
-  const first = turns.find((t) => (t.userText ?? '').trim().length > 0);
-  if (!first) return 'New conversation';
-  const t = first.userText.trim();
+  const first = turns.find(
+    (t) =>
+      (t.userText ?? '').trim().length > 0 ||
+      (t.sharedPost?.caption ?? '').trim().length > 0,
+  );
+  if (!first) {
+    const mediaTurn = turns.find(
+      (t) =>
+        t.attachments.length > 0 ||
+        Boolean(t.sharedPost?.imageUrl || t.sharedPost?.videoUrl),
+    );
+    return mediaTurn ? 'Shared media chat' : 'New conversation';
+  }
+  const t = (first.userText ?? '').trim() || (first.sharedPost?.caption ?? '').trim();
   const max = 56;
   if (t.length <= max) return t;
   return `${t.slice(0, max - 1)}…`;

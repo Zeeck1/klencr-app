@@ -4,6 +4,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { SmartFeedFullViewVideoSheet } from '../components/SmartFeedFullViewVideoSheet';
 import { SmartFeedAdvicesSheet } from '../components/SmartFeedAdvicesSheet';
 import { SmartFeedAdvicesOverlayProvider } from './SmartFeedAdvicesOverlayContext';
+import { ImageViewerOverlayProvider } from '../components/ImageViewerSafeHeader';
 import {
   isSmartFeedCardFirstFrameReady,
   resumeSmartFeedVideoStream,
@@ -16,15 +17,24 @@ import type { QuestionWithAnswers } from '../types/database';
 
 const CARD_TAKEOVER_POST_LANDING_MAX_MS = 32;
 
+type OpenFullViewOptions = {
+  keepPlayingOnClose?: boolean;
+};
+
 type OverlayState = {
   post: QuestionWithAnswers;
   initialPositionMs: number;
   openKey: number;
+  keepPlayingOnClose: boolean;
 };
 
 type SmartFeedFullViewOverlayContextValue = {
   isFullViewOpen: boolean;
-  openFullViewVideo: (post: QuestionWithAnswers, initialPositionMs?: number) => void;
+  openFullViewVideo: (
+    post: QuestionWithAnswers,
+    initialPositionMs?: number,
+    options?: OpenFullViewOptions,
+  ) => void;
   closeFullViewVideo: () => void;
 };
 
@@ -127,14 +137,18 @@ export function SmartFeedFullViewOverlayProvider({ children }: { children: React
   );
 
   const openFullViewVideo = useCallback(
-    (post: QuestionWithAnswers, initialPositionMs = 0) => {
+    (post: QuestionWithAnswers, initialPositionMs = 0, options?: OpenFullViewOptions) => {
       cancelPendingTakeover();
-      suspendSmartFeedVideoStream();
+      const keepPlayingOnClose = options?.keepPlayingOnClose ?? true;
+      if (keepPlayingOnClose) {
+        suspendSmartFeedVideoStream();
+      }
       openSeqRef.current += 1;
       setOverlay({
         post,
         initialPositionMs,
         openKey: openSeqRef.current,
+        keepPlayingOnClose,
       });
     },
     [cancelPendingTakeover],
@@ -165,33 +179,49 @@ export function SmartFeedFullViewOverlayProvider({ children }: { children: React
         closeFullViewVideo: closeImmediateFromExternal,
       }}
     >
-      <SmartFeedAdvicesOverlayProvider
-        renderOverlay={(sheet) => (
-          <SmartFeedAdvicesSheet
-            key={sheet.id}
-            visible
-            host="overlay"
-            postId={sheet.postId}
-            adviceCount={sheet.adviceCount}
-            aiAnswers={sheet.aiAnswers}
-            blockSiblingPressRef={sheet.blockSiblingPressRef}
-            onUserPress={sheet.onUserPress}
-            onClose={sheet.onClose}
-            maxHeightRatio={sheet.maxHeightRatio}
-          />
-        )}
-      >
-        {children}
-      </SmartFeedAdvicesOverlayProvider>
+      <ImageViewerOverlayProvider>
+        <SmartFeedAdvicesOverlayProvider
+          renderOverlay={(sheet) => (
+            <SmartFeedAdvicesSheet
+              key={sheet.id}
+              visible
+              host="overlay"
+              postId={sheet.postId}
+              adviceCount={sheet.adviceCount}
+              aiAnswers={sheet.aiAnswers}
+              initialTab={sheet.initialTab}
+              initialModel={sheet.initialModel}
+              blockSiblingPressRef={sheet.blockSiblingPressRef}
+              onUserPress={sheet.onUserPress}
+              onClose={sheet.onClose}
+              maxHeightRatio={sheet.maxHeightRatio}
+            />
+          )}
+        >
+          {children}
+        </SmartFeedAdvicesOverlayProvider>
+      </ImageViewerOverlayProvider>
       {overlay ? (
         <SmartFeedFullViewVideoOverlayHost
           key={`${overlay.post.id}:${overlay.openKey}`}
           overlay={overlay}
-          onBeforeFinishClose={() => prepareCardTakeover(overlay.post.id)}
-          onLandedOnCard={() => finishLandingOnCard(overlay.post.id)}
+          onBeforeFinishClose={() => {
+            if (overlay.keepPlayingOnClose) {
+              prepareCardTakeover(overlay.post.id);
+            }
+          }}
+          onLandedOnCard={() => {
+            if (overlay.keepPlayingOnClose) {
+              finishLandingOnCard(overlay.post.id);
+            } else {
+              dismissNow();
+            }
+          }}
           onImmediateDismiss={() => {
             dismissNow();
-            resumeSmartFeedVideoStream();
+            if (overlay.keepPlayingOnClose) {
+              resumeSmartFeedVideoStream();
+            }
           }}
         />
       ) : null}
@@ -225,7 +255,7 @@ function SmartFeedFullViewVideoOverlayHost({
       post={overlay.post}
       initialPositionMs={overlay.initialPositionMs}
       isFocused={isMainFocused}
-      keepPlayingOnClose
+      keepPlayingOnClose={overlay.keepPlayingOnClose}
       onBeforeFinishClose={onBeforeFinishClose}
       onFinishClose={onLandedOnCard}
       onOpenUserProfile={handleOpenUserProfile}

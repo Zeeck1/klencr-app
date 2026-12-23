@@ -31,7 +31,7 @@ import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { getDocumentAsync } from '../lib/documentPicker';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import { useNavigation, useFocusEffect } from '@react-navigation/native';
+import { useNavigation, useFocusEffect, useRoute, type RouteProp } from '@react-navigation/native';
 import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { formatDistanceToNow } from 'date-fns';
 
@@ -49,6 +49,11 @@ import { pickAndPrepareVideo } from '../lib/videoUpload';
 import { generateLocalVideoThumbnail } from '../lib/videoThumbnail';
 import * as FileSystem from 'expo-file-system/legacy';
 import { AiStudioComposerMediaPreview } from '../components/AiStudioComposerMediaPreview';
+import { CachedImageViewer, makeImageViewerHeader } from '../components/ImageViewerSafeHeader';
+import { Video, ResizeMode } from '../lib/expoAvCompat';
+import { useSmartFeedFullViewOverlay } from '../contexts/SmartFeedFullViewOverlayContext';
+import { setSmartFeedHeroRect } from '../contexts/SmartFeedVideoActiveContext';
+import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import {
   AI_STUDIO_DEFAULT_MODEL,
   AI_STUDIO_MODEL_ORDER,
@@ -63,7 +68,7 @@ import { AiModelTierSelector } from '../components/AiModelTierSelector';
 import { PremiumUpgradeModal } from '../components/PremiumUpgradeModal';
 import { RewardedAdsGateModal } from '../components/RewardedAdsGateModal';
 import { requiresRewardedAdsForUpload, useRewardedAdsGate } from '../hooks/useRewardedAdsGate';
-import type { AIAttachment, AIStudioTurn, AIStudioChatSessionStored } from '../types/aiStudio';
+import type { AIAttachment, AIStudioSharedPost, AIStudioTurn, AIStudioChatSessionStored } from '../types/aiStudio';
 import {
   aiStudioActiveSessionKey,
   loadAiStudioSessions,
@@ -76,8 +81,8 @@ import type { ThemeColors } from '../constants/theme';
 import { Spacing, FontSize, BorderRadius } from '../constants/theme';
 import { AiResponseWithLinks } from '../components/AiResponseWithLinks';
 import { UserMessageBubble } from '../components/UserMessageBubble';
+import { VideoPosterImage } from '../components/VideoPosterImage';
 import { AiStudioStatusBubble } from '../components/AiStudioStatusBubble';
-import { AiStudioLatestModelsCarousel } from '../components/AiStudioLatestModelsCarousel';
 import { AiModelLogo } from '../components/AiModelLogo';
 import { FlipHeaderTitle } from '../components/FlipHeaderTitle';
 import { AiStudioShareToFeedSheet } from '../components/AiStudioShareToFeedSheet';
@@ -89,7 +94,7 @@ import {
   startAiStudioSpeechInput,
   stopAiStudioSpeechInput,
 } from '../lib/aiStudioSpeechInput';
-import type { PostVisibility } from '../types/database';
+import type { PostVisibility, QuestionWithAnswers } from '../types/database';
 import {
   defaultAiStudioDailyQuota,
   formatAiStudioDailyQuotaLabel,
@@ -100,6 +105,7 @@ import {
 
 const MODEL_ORDER = AI_STUDIO_MODEL_ORDER;
 const DEFAULT_MODEL = AI_STUDIO_DEFAULT_MODEL;
+const KLENCR_HEADER_LOGO = require('../../assets/images/Flip-logo.png');
 
 /** Scroll distance from latest anchor for auto-follow behavior. */
 const FOLLOW_LATEST_THRESHOLD = 700;
@@ -210,8 +216,8 @@ function AttachmentPill({
     attachment.type === 'audio'
       ? `Audio (${Math.round((attachment.durationMs ?? 0) / 1000)}s)`
       : attachment.name.length > 22
-      ? attachment.name.slice(0, 20) + '…'
-      : attachment.name;
+        ? attachment.name.slice(0, 20) + '…'
+        : attachment.name;
 
   return (
     <View style={[styles.attachPill, styles.attachPillFile, { backgroundColor: bg }]}>
@@ -479,6 +485,7 @@ function ChatTurnItem({
         <UserMessageBubble
           userText={turn.userText}
           attachments={turn.attachments}
+          sharedPost={turn.sharedPost}
           isDark={isDark}
           colors={colors}
           onEdit={onEditTurn ? () => onEditTurn(turn.id) : undefined}
@@ -518,8 +525,13 @@ function ChatTurnItem({
 
 export function AIStudioScreen() {
   const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList, 'AIStudio'>>();
+  const route = useRoute<RouteProp<MainTabParamList, 'AIStudio'>>();
+  const handledPrefillNonceRef = useRef<number | null>(null);
+  const hydratedUserIdRef = useRef<string | null>(null);
+  const turnsSnapRef = useRef<AIStudioTurn[]>([]);
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  const studioHeaderHeight = insets.top + Spacing.sm + 42 + Spacing.md;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const { user } = useAuth();
   const isPremium = user?.is_premium ?? false;
@@ -647,9 +659,9 @@ export function AIStudioScreen() {
       index,
       animated,
       viewPosition: 0,
-      viewOffset: Spacing.xs,
+      viewOffset: studioHeaderHeight + Spacing.md,
     });
-  }, []);
+  }, [studioHeaderHeight]);
 
   const scrollToMaxOffset = useCallback((animated: boolean) => {
     const { contentHeight, layoutHeight } = scrollMetricsRef.current;
@@ -740,6 +752,123 @@ export function AIStudioScreen() {
     defaultAiStudioDailyQuota(isPremium),
   );
   const [studioDailyQuotaLoading, setStudioDailyQuotaLoading] = useState(false);
+  const [sharedPostCard, setSharedPostCard] = useState<{
+    imageUrl?: string;
+    videoUrl?: string;
+    caption?: string;
+    authorName?: string;
+    authorAvatarUrl?: string | null;
+    sourcePost?: QuestionWithAnswers;
+  } | null>(null);
+  const [sharedViewerOpen, setSharedViewerOpen] = useState(false);
+  const [hideSharedCardPhoto, setHideSharedCardPhoto] = useState(false);
+  const [sharedImageAspect, setSharedImageAspect] = useState<number | undefined>(undefined);
+  const [sharedVideoMuted, setSharedVideoMuted] = useState(false);
+  const sharedCardRef = useRef<React.ComponentRef<typeof View>>(null);
+  const { isFullViewOpen: isStudioVideoFullViewOpen, openFullViewVideo } =
+    useSmartFeedFullViewOverlay();
+  const SharedViewerHeader = useMemo(
+    () =>
+      makeImageViewerHeader(() => {
+        setHideSharedCardPhoto(false);
+        setSharedViewerOpen(false);
+      }),
+    [],
+  );
+
+  const sharedHeroPostId = sharedPostCard?.sourcePost?.id ?? 'ai-studio-shared-card';
+
+  const measureSharedCardRect = useCallback(() => {
+    if (!sharedCardRef.current?.measureInWindow) return;
+    sharedCardRef.current.measureInWindow((x, y, w, h) => {
+      if (w > 20 && h > 20) {
+        setSmartFeedHeroRect(sharedHeroPostId, {
+          x,
+          y,
+          width: w,
+          height: h,
+          borderRadius: 24,
+        });
+      }
+    });
+  }, [sharedHeroPostId]);
+
+  useEffect(() => {
+    const nonce = route.params?.prefillNonce;
+    if (!nonce || handledPrefillNonceRef.current === nonce) return;
+    handledPrefillNonceRef.current = nonce;
+    const sourcePost = route.params?.sourcePost;
+    const prefillVid = route.params?.prefillVideoUrl ?? sourcePost?.video_url ?? undefined;
+    const prefillVidThumb =
+      route.params?.prefillVideoThumbnailUrl ?? sourcePost?.video_thumbnail_url ?? null;
+    const prefillVidDur =
+      route.params?.prefillVideoDurationSec ?? sourcePost?.video_duration_sec ?? null;
+    const prefillImg =
+      route.params?.prefillImageUrl ??
+      (!prefillVid ? sourcePost?.image_url ?? undefined : undefined);
+    const prefillTxt =
+      (route.params?.prefillText ?? sourcePost?.question_text ?? '').trim() || undefined;
+    const authorName = route.params?.sourceAuthorName ?? sourcePost?.user?.display_name;
+    const authorAvatarUrl =
+      route.params?.sourceAuthorAvatarUrl ?? sourcePost?.user?.avatar_url ?? null;
+    setActiveSessionId(newSessionId());
+    setTurns([]);
+    turnsSnapRef.current = [];
+    setHistoryOpen(false);
+    setText('');
+    setSharedVideoMuted(false);
+    setSharedViewerOpen(false);
+    setHideSharedCardPhoto(false);
+    setSharedImageAspect(undefined);
+    const cardImageUrl = prefillImg || prefillVidThumb || undefined;
+    setSharedPostCard(
+      cardImageUrl || prefillVid || prefillTxt
+        ? {
+          imageUrl: cardImageUrl,
+          videoUrl: prefillVid,
+          caption: prefillTxt,
+          authorName,
+          authorAvatarUrl,
+          sourcePost,
+        }
+        : null,
+    );
+    setAttachments(
+      prefillVid
+        ? [
+          {
+            uri: prefillVid,
+            uploadedUrl: prefillVid,
+            thumbnailUrl: prefillVidThumb ?? undefined,
+            sourcePostId: sourcePost?.id,
+            name: 'video.mp4',
+            type: 'video',
+            durationSec: prefillVidDur ?? undefined,
+          },
+        ]
+        : prefillImg
+          ? [
+            {
+              uri: prefillImg,
+              uploadedUrl: prefillImg,
+              sourcePostId: sourcePost?.id,
+              name: 'photo.jpg',
+              type: 'image',
+            },
+          ]
+          : [],
+    );
+  }, [
+    route.params?.prefillImageUrl,
+    route.params?.prefillNonce,
+    route.params?.prefillText,
+    route.params?.prefillVideoDurationSec,
+    route.params?.prefillVideoThumbnailUrl,
+    route.params?.prefillVideoUrl,
+    route.params?.sourceAuthorAvatarUrl,
+    route.params?.sourceAuthorName,
+    route.params?.sourcePost,
+  ]);
 
   const refreshStudioDailyQuota = useCallback(async () => {
     if (isPremium) return;
@@ -773,12 +902,12 @@ export function AIStudioScreen() {
 
   // ── Derived ──────────────────────────────────────────────────────────────
   const canSend =
-    (text.trim().length > 0 || attachments.length > 0) &&
+    (text.trim().length > 0 || attachments.length > 0 || Boolean(sharedPostCard)) &&
     !sending &&
     !uploadingMedia &&
     !isListening &&
     !(isPremium && premiumAiExhausted) &&
-    !( !isPremium && studioDailyQuota.remaining <= 0 && !studioDailyQuotaLoading);
+    !(!isPremium && studioDailyQuota.remaining <= 0 && !studioDailyQuotaLoading);
 
   const speechInputAvailable = useMemo(() => isAiStudioSpeechInputAvailable(), []);
 
@@ -813,31 +942,53 @@ export function AIStudioScreen() {
     [sessions],
   );
 
-  /** Load sidebar history; always start a blank thread after login or app restart. */
+  /** Keep `turnsSnapRef` synced for immediate session saves and multi-turn context. */
+  useEffect(() => {
+    turnsSnapRef.current = turns;
+  }, [turns]);
+
+  /** Load sidebar history; preserve active Smart Feed prefill on initial mount / auth hydration. */
   useEffect(() => {
     let cancelled = false;
+    const prevUid = hydratedUserIdRef.current;
+    const isRealAccountSwitch =
+      prevUid !== null && prevUid !== 'anonymous' && prevUid !== userStorageId;
+    hydratedUserIdRef.current = userStorageId;
+
+    const hasIncomingPrefill =
+      Boolean(route.params?.prefillNonce) || handledPrefillNonceRef.current !== null;
+
     setSessionsHydrated(false);
-    setTurns([]);
-    setText('');
-    setAttachments([]);
-    setSelectedModels(() => new Set([DEFAULT_MODEL]));
-    pollTimers.current.forEach((timer) => clearTimeout(timer));
-    pollTimers.current.clear();
+    if (isRealAccountSwitch || (!hasIncomingPrefill && prevUid === null)) {
+      setTurns([]);
+      turnsSnapRef.current = [];
+      setText('');
+      setAttachments([]);
+      if (isRealAccountSwitch) {
+        setSharedPostCard(null);
+      }
+      setSelectedModels(() => new Set([DEFAULT_MODEL]));
+      pollTimers.current.forEach((timer) => clearTimeout(timer));
+      pollTimers.current.clear();
+    }
 
     (async () => {
       const list = await loadAiStudioSessions(userStorageId);
-      const nextId = newSessionId();
-      await AsyncStorage.setItem(aiStudioActiveSessionKey(userStorageId), nextId);
+      const fallbackId = newSessionId();
 
       if (cancelled) return;
       setSessions(list);
-      setActiveSessionId(nextId);
+      setActiveSessionId((prev) => {
+        const chosen = isRealAccountSwitch ? fallbackId : (prev ?? fallbackId);
+        void AsyncStorage.setItem(aiStudioActiveSessionKey(userStorageId), chosen);
+        return chosen;
+      });
       setSessionsHydrated(true);
     })();
     return () => {
       cancelled = true;
     };
-  }, [userStorageId]);
+  }, [userStorageId, route.params?.prefillNonce]);
 
   /** Drop in-flight polls when switching stored threads. */
   useEffect(() => {
@@ -893,6 +1044,7 @@ export function AIStudioScreen() {
     setTurns([]);
     setText('');
     setAttachments([]);
+    setSharedPostCard(null);
     Keyboard.dismiss();
     setHistoryOpen(false);
     setSessions(await loadAiStudioSessions(userStorageId));
@@ -1188,7 +1340,18 @@ export function AIStudioScreen() {
     setSharingTurnId(turnId);
 
     try {
-      const { alreadyPublished } = await shareStudioTurnToFeed(questionId, shareVisibility);
+      const targetTurn =
+        turns.find((t) => t.id === turnId) ??
+        turnsSnapRef.current.find((t) => t.id === turnId);
+      const cleanQuestionText =
+        targetTurn?.userText?.trim() ||
+        targetTurn?.sharedPost?.caption?.trim() ||
+        null;
+      const { alreadyPublished } = await shareStudioTurnToFeed(
+        questionId,
+        shareVisibility,
+        cleanQuestionText,
+      );
       markTurnShared(turnId);
       setShareTarget(null);
 
@@ -1226,7 +1389,7 @@ export function AIStudioScreen() {
     } finally {
       setSharingTurnId(null);
     }
-  }, [markTurnShared, navigation, shareTarget, shareVisibility]);
+  }, [markTurnShared, navigation, shareTarget, shareVisibility, turns]);
 
   // ── Send message ─────────────────────────────────────────────────────────
   const handleSend = useCallback(async () => {
@@ -1235,7 +1398,34 @@ export function AIStudioScreen() {
     Keyboard.dismiss();
 
     const models = selectedModelList;
+    const sharedCardSnap = sharedPostCard;
     const atts = [...attachments];
+    if (sharedCardSnap?.videoUrl && !atts.some((a) => a.type === 'video')) {
+      atts.push({
+        uri: sharedCardSnap.videoUrl,
+        uploadedUrl: sharedCardSnap.videoUrl,
+        thumbnailUrl:
+          sharedCardSnap.sourcePost?.video_thumbnail_url ??
+          sharedCardSnap.imageUrl ??
+          undefined,
+        durationSec: sharedCardSnap.sourcePost?.video_duration_sec ?? undefined,
+        sourcePostId: sharedCardSnap.sourcePost?.id,
+        name: 'video.mp4',
+        type: 'video',
+      });
+    } else if (
+      sharedCardSnap?.imageUrl &&
+      !sharedCardSnap.videoUrl &&
+      !atts.some((a) => a.type === 'image')
+    ) {
+      atts.push({
+        uri: sharedCardSnap.imageUrl,
+        uploadedUrl: sharedCardSnap.imageUrl,
+        sourcePostId: sharedCardSnap.sourcePost?.id,
+        name: 'photo.jpg',
+        type: 'image',
+      });
+    }
     const hasMediaUpload = atts.some((a) => a.type === 'image' || a.type === 'video');
 
     let rewardedAdCount = 0;
@@ -1244,6 +1434,28 @@ export function AIStudioScreen() {
       if (watched < models.length) return;
       rewardedAdCount = watched;
     }
+
+    const sid = activeSessionId ?? newSessionId();
+    if (!activeSessionId) {
+      setActiveSessionId(sid);
+    }
+
+    const sharedCaptionContext =
+      (sharedCardSnap?.caption ?? sharedCardSnap?.sourcePost?.question_text ?? '').trim() || null;
+    const sharedPostPayload: AIStudioSharedPost | undefined = sharedCardSnap
+      ? {
+        postId: sharedCardSnap.sourcePost?.id,
+        caption: sharedCaptionContext ?? undefined,
+        imageUrl: !sharedCardSnap.videoUrl ? sharedCardSnap.imageUrl : undefined,
+        videoUrl: sharedCardSnap.videoUrl,
+        videoThumbnailUrl:
+          sharedCardSnap.sourcePost?.video_thumbnail_url ??
+          (sharedCardSnap.videoUrl ? sharedCardSnap.imageUrl ?? null : null),
+        videoDurationSec: sharedCardSnap.sourcePost?.video_duration_sec ?? null,
+        authorName: sharedCardSnap.authorName,
+        authorAvatarUrl: sharedCardSnap.authorAvatarUrl ?? null,
+      }
+      : undefined;
 
     const turnId = `turn-${Date.now()}`;
 
@@ -1255,14 +1467,31 @@ export function AIStudioScreen() {
       timestamp: new Date().toISOString(),
       userText: trimmed,
       attachments: atts,
+      sharedPost: sharedPostPayload,
       selectedModels: models,
       responses: initialResponses,
     };
 
-    setTurns((prev) => [...prev, newTurn]);
+    const prevTurnsSnap = turnsSnapRef.current;
+    const nextTurnsInitial = [...prevTurnsSnap, newTurn];
+    turnsSnapRef.current = nextTurnsInitial;
+    setTurns(nextTurnsInitial);
+    void (async () => {
+      await upsertAiStudioSession(userStorageId, {
+        id: sid,
+        updatedAt: new Date().toISOString(),
+        title: deriveSessionTitle(nextTurnsInitial),
+        selectedModels: models,
+        turns: nextTurnsInitial,
+      });
+      await AsyncStorage.setItem(aiStudioActiveSessionKey(userStorageId), sid);
+      const nextList = await loadAiStudioSessions(userStorageId);
+      setSessions(nextList);
+    })();
     followLatestRef.current = true;
     setText('');
     setAttachments([]);
+    setSharedPostCard(null);
     setSending(true);
 
     try {
@@ -1280,20 +1509,73 @@ export function AIStudioScreen() {
         if (!session) throw new Error('Not authenticated');
 
         if (videoAtt) {
-          const thumbUri = await generateLocalVideoThumbnail(videoAtt.uri);
-          if (!thumbUri) {
-            throw new Error('Could not prepare this video. Try another clip.');
+          if (videoAtt.uploadedUrl || /^https?:\/\//i.test(videoAtt.uri)) {
+            videoUrl = videoAtt.uploadedUrl ?? videoAtt.uri;
+            videoDurationSec =
+              videoAtt.durationSec ?? sharedCardSnap?.sourcePost?.video_duration_sec ?? null;
+            videoThumbnailUrl =
+              videoAtt.thumbnailUrl ??
+              sharedCardSnap?.sourcePost?.video_thumbnail_url ??
+              sharedCardSnap?.imageUrl ??
+              null;
+            if (!videoThumbnailUrl) {
+              try {
+                const thumbUri = await generateLocalVideoThumbnail(videoUrl);
+                if (thumbUri) {
+                  videoThumbnailUrl = await uploadQuestionVideoThumbnail(thumbUri, session.user.id);
+                }
+              } catch {
+                /* best-effort thumbnail for AI vision */
+              }
+            }
+          } else {
+            const thumbUri = await generateLocalVideoThumbnail(videoAtt.uri);
+            if (!thumbUri) {
+              throw new Error('Could not prepare this video. Try another clip.');
+            }
+            videoThumbnailUrl = await uploadQuestionVideoThumbnail(thumbUri, session.user.id);
+            videoUrl = await uploadQuestionVideo(videoAtt.uri, session.user.id, {
+              mimeType: videoAtt.mimeType ?? 'video/mp4',
+              fileExtension: videoAtt.fileExtension ?? 'mp4',
+              compressed: true,
+            });
+            videoDurationSec = videoAtt.durationSec ?? null;
+            void FileSystem.deleteAsync(thumbUri, { idempotent: true }).catch(() => { });
           }
-          videoThumbnailUrl = await uploadQuestionVideoThumbnail(thumbUri, session.user.id);
-          videoUrl = await uploadQuestionVideo(videoAtt.uri, session.user.id, {
-            mimeType: videoAtt.mimeType ?? 'video/mp4',
-            fileExtension: videoAtt.fileExtension ?? 'mp4',
-            compressed: true,
-          });
-          videoDurationSec = videoAtt.durationSec ?? null;
-          void FileSystem.deleteAsync(thumbUri, { idempotent: true }).catch(() => {});
+          if (videoUrl || videoThumbnailUrl) {
+            setTurns((prev) =>
+              prev.map((t) => {
+                if (t.id !== turnId) return t;
+                return {
+                  ...t,
+                  sharedPost: t.sharedPost
+                    ? {
+                      ...t.sharedPost,
+                      videoUrl: videoUrl ?? t.sharedPost.videoUrl,
+                      videoThumbnailUrl: videoThumbnailUrl ?? t.sharedPost.videoThumbnailUrl,
+                    }
+                    : t.sharedPost,
+                  attachments: t.attachments.map((a) =>
+                    a.type === 'video'
+                      ? {
+                        ...a,
+                        uploadedUrl: videoUrl ?? a.uploadedUrl,
+                        thumbnailUrl: videoThumbnailUrl ?? a.thumbnailUrl,
+                      }
+                      : a,
+                  ),
+                };
+              }),
+            );
+          }
         } else if (imageAtt) {
-          imageUrl = await uploadQuestionImage(imageAtt.uri, session.user.id);
+          if (imageAtt.uploadedUrl) {
+            imageUrl = imageAtt.uploadedUrl;
+          } else if (/^https?:\/\//i.test(imageAtt.uri)) {
+            imageUrl = imageAtt.uri;
+          } else {
+            imageUrl = await uploadQuestionImage(imageAtt.uri, session.user.id);
+          }
           setTurns((prev) =>
             prev.map((t) => {
               if (t.id !== turnId) return t;
@@ -1309,9 +1591,89 @@ export function AIStudioScreen() {
         setUploadingMedia(false);
       }
 
-      // Build the question text (append file/audio notes)
+      // Carry forward shared/uploaded visual context across follow-up turns in the same thread
+      if (!imageUrl && !videoUrl && prevTurnsSnap.length > 0) {
+        for (let i = prevTurnsSnap.length - 1; i >= 0; i--) {
+          const pt = prevTurnsSnap[i];
+          const ptVidThumb =
+            pt.attachments.find((a) => a.type === 'video')?.thumbnailUrl ??
+            pt.sharedPost?.videoThumbnailUrl ??
+            null;
+          const ptImg =
+            pt.attachments.find((a) => a.type === 'image')?.uploadedUrl ??
+            pt.attachments.find((a) => a.type === 'image')?.uri ??
+            (!pt.sharedPost?.videoUrl ? pt.sharedPost?.imageUrl ?? null : null);
+          const candidate = ptImg ?? ptVidThumb;
+          if (candidate && /^https?:\/\//i.test(candidate)) {
+            imageUrl = candidate;
+            break;
+          }
+        }
+      }
+
+      // Build the question text (include prior thread turns + shared post text/media context + file/audio notes so all AIs can read it)
       const fileAtts = atts.filter((a) => a.type === 'file' || a.type === 'audio');
-      let questionText = trimmed;
+      const parts: string[] = [];
+
+      if (prevTurnsSnap.length > 0) {
+        const historyLines: string[] = [];
+        for (const pt of prevTurnsSnap.slice(-6)) {
+          const ptShared = pt.sharedPost?.caption?.trim();
+          const ptUser = pt.userText.trim();
+          const userSummary = [
+            ptShared ? `[Shared Smart Feed post: "${ptShared}"]` : '',
+            ptUser,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          if (userSummary) {
+            historyLines.push(`User: ${userSummary}`);
+          }
+          const ptPrimary = primaryModelForTurn(pt);
+          const ptReply = pt.responses[ptPrimary]?.text?.trim();
+          if (ptReply) {
+            const clipped = ptReply.length > 600 ? `${ptReply.slice(0, 600)}…` : ptReply;
+            historyLines.push(`Assistant: ${clipped}`);
+          }
+        }
+        if (historyLines.length > 0) {
+          parts.push(`[Conversation thread history]\n${historyLines.join('\n')}`);
+        }
+      }
+
+      if (sharedCardSnap) {
+        const authorTag = sharedCardSnap.authorName ? ` by ${sharedCardSnap.authorName}` : '';
+        const mediaKind = sharedCardSnap.videoUrl
+          ? 'video post'
+          : sharedCardSnap.imageUrl
+            ? 'photo post'
+            : 'text post';
+        if (sharedCaptionContext) {
+          parts.push(`Shared Smart Feed ${mediaKind}${authorTag}:\n"${sharedCaptionContext}"`);
+        } else {
+          parts.push(`[User shared a Smart Feed ${mediaKind}${authorTag} to AI Studio]`);
+        }
+        // Fallback context only when a shared video frame could not be extracted
+        if (
+          sharedCardSnap.videoUrl &&
+          !videoThumbnailUrl &&
+          sharedCardSnap.sourcePost?.ai_answers?.length
+        ) {
+          const existingInsight = sharedCardSnap.sourcePost.ai_answers[0]?.answer_text?.trim();
+          if (existingInsight) {
+            parts.push(
+              `[Prior post context: ${existingInsight.slice(0, 500)}]`,
+            );
+          }
+        }
+      }
+
+      if (trimmed) {
+        parts.push(sharedCardSnap || prevTurnsSnap.length > 0 ? `User message: ${trimmed}` : trimmed);
+      } else if (sharedCaptionContext && !imageUrl && !videoUrl) {
+        parts.push('Please read and respond thoughtfully to this shared post.');
+      }
+
       if (fileAtts.length > 0) {
         const notes = fileAtts
           .map((a) =>
@@ -1320,8 +1682,10 @@ export function AIStudioScreen() {
               : `[Attached file: ${a.name}]`,
           )
           .join(' ');
-        questionText = questionText ? `${questionText}\n${notes}` : notes;
+        parts.push(notes);
       }
+
+      const questionText = parts.join('\n\n');
 
       const result = await askAi(questionText, imageUrl, {
         models,
@@ -1376,7 +1740,7 @@ export function AIStudioScreen() {
       if (isPremium) void refreshPremiumAiUsage();
       else void refreshStudioDailyQuota();
     }
-  }, [canSend, text, attachments, selectedModelList, pollAnswers, mergeSlugs, isPremium, refreshPremiumAiUsage, refreshStudioDailyQuota, webSearchEnabled, modelTier, requestRewardedAds]);
+  }, [canSend, text, attachments, selectedModelList, pollAnswers, mergeSlugs, isPremium, refreshPremiumAiUsage, refreshStudioDailyQuota, webSearchEnabled, modelTier, requestRewardedAds, sharedPostCard, activeSessionId, userStorageId]);
 
   // ── Image picker ─────────────────────────────────────────────────────────
   const handlePickImage = useCallback(async () => {
@@ -1698,8 +2062,295 @@ export function AIStudioScreen() {
   }, [keyboardHeight, turns.length, scrollLatestIntoView]);
 
   // ── Empty state ──────────────────────────────────────────────────────────
-  const EmptyState = useMemo(
-    () => (
+  const EmptyState = useMemo(() => {
+    if (sharedPostCard) {
+      const cardW = Math.min(300, windowWidth - Spacing.xl * 2);
+      const authorLabel = sharedPostCard.authorName ?? 'User';
+
+      if (!sharedPostCard.imageUrl && !sharedPostCard.videoUrl) {
+        return (
+          <View style={styles.sharedEmptyWrap}>
+            <View
+              style={[
+                styles.sharedTextCardShadow,
+                {
+                  width: cardW,
+                  backgroundColor: isDark ? '#181826' : colors.surface,
+                  shadowColor: isDark ? '#000000' : colors.primary,
+                  shadowOpacity: isDark ? 0.45 : 0.16,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.sharedTextCardRoot,
+                  {
+                    backgroundColor: isDark ? '#181826' : colors.surface,
+                    borderColor: isDark ? 'rgba(255,255,255,0.14)' : colors.borderLight,
+                  },
+                ]}
+              >
+                <View style={styles.sharedTextCardTopRow}>
+                  <View style={styles.sharedCardPill}>
+                    <Text style={styles.sharedCardPillText}>Shared to Studio</Text>
+                  </View>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.sharedCardCloseBtn,
+                      {
+                        backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : colors.borderLight,
+                        borderColor: isDark ? 'rgba(255,255,255,0.18)' : 'transparent',
+                      },
+                    ]}
+                    onPress={() => setSharedPostCard(null)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove shared post"
+                  >
+                    <Ionicons
+                      name="close"
+                      size={16}
+                      color={isDark ? '#FFFFFF' : colors.textSecondary}
+                    />
+                  </TouchableOpacity>
+                </View>
+
+                {sharedPostCard.caption ? (
+                  <Text
+                    style={[styles.sharedTextCardBody, { color: colors.text }]}
+                    numberOfLines={6}
+                  >
+                    {sharedPostCard.caption}
+                  </Text>
+                ) : null}
+
+                <View style={styles.sharedTextCardAuthorRow}>
+                  <View style={styles.sharedCardAvatar}>
+                    {sharedPostCard.authorAvatarUrl ? (
+                      <Image
+                        source={{ uri: sharedPostCard.authorAvatarUrl }}
+                        style={StyleSheet.absoluteFill}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <Text style={styles.sharedCardAvatarText}>
+                        {authorLabel[0]?.toUpperCase() ?? 'U'}
+                      </Text>
+                    )}
+                  </View>
+                  <Text
+                    style={[
+                      styles.sharedCardAuthorName,
+                      { color: isDark ? 'rgba(255,255,255,0.85)' : colors.textSecondary },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {authorLabel}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          </View>
+        );
+      }
+
+      const cardH = Math.min(340, Math.max(230, Math.round(windowHeight * 0.36)));
+      const openSharedMediaFullView = () => {
+        measureSharedCardRect();
+        if (sharedPostCard.videoUrl) {
+          const fallbackPost: QuestionWithAnswers = sharedPostCard.sourcePost ?? {
+            id: sharedHeroPostId,
+            user_id: user?.id ?? 'shared',
+            question_text: sharedPostCard.caption ?? '',
+            image_url: null,
+            video_url: sharedPostCard.videoUrl,
+            video_thumbnail_url: sharedPostCard.imageUrl ?? null,
+            is_published: true,
+            is_surprised: false,
+            created_at: new Date().toISOString(),
+            ai_answers: [],
+            reaction_counts: { funny: 0, smart: 0, god: 0 },
+            comment_count: 0,
+            user: {
+              id: user?.id ?? 'shared',
+              display_name: authorLabel,
+              avatar_url: sharedPostCard.authorAvatarUrl ?? null,
+              is_premium: false,
+            },
+          };
+          if (sharedCardRef.current?.measureInWindow) {
+            sharedCardRef.current.measureInWindow((x, y, w, h) => {
+              if (w > 20 && h > 20) {
+                setSmartFeedHeroRect(fallbackPost.id, {
+                  x,
+                  y,
+                  width: w,
+                  height: h,
+                  borderRadius: 24,
+                });
+              }
+              openFullViewVideo(fallbackPost, 0, { keepPlayingOnClose: false });
+            });
+            return;
+          }
+          openFullViewVideo(fallbackPost, 0, { keepPlayingOnClose: false });
+          return;
+        }
+        if (sharedPostCard.imageUrl) {
+          setSharedViewerOpen(true);
+        }
+      };
+
+      return (
+        <View style={styles.sharedEmptyWrap}>
+          <View
+            ref={sharedCardRef}
+            onLayout={measureSharedCardRect}
+            onTouchStart={measureSharedCardRect}
+            collapsable={false}
+            style={[
+              styles.sharedCardShadow,
+              {
+                width: cardW,
+                height: cardH,
+                shadowOpacity: isDark ? 0.5 : 0.24,
+                opacity: hideSharedCardPhoto || (sharedPostCard.videoUrl && isStudioVideoFullViewOpen) ? 0 : 1,
+              },
+            ]}
+          >
+            <Pressable
+              style={[
+                styles.sharedCardRoot,
+                {
+                  borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.9)',
+                },
+              ]}
+              onPressIn={measureSharedCardRect}
+              onPress={openSharedMediaFullView}
+              accessibilityRole="button"
+              accessibilityLabel={sharedPostCard.videoUrl ? 'Play shared video' : 'View shared photo'}
+            >
+              {sharedPostCard.imageUrl ? (
+                <Image
+                  source={{ uri: sharedPostCard.imageUrl }}
+                  style={StyleSheet.absoluteFill}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                  onLoad={(ev) => {
+                    const w = ev.source?.width;
+                    const h = ev.source?.height;
+                    if (typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0) {
+                      setSharedImageAspect(w / h);
+                    }
+                  }}
+                />
+              ) : null}
+
+              {sharedPostCard.videoUrl && !sharedPostCard.imageUrl ? (
+                <VideoPosterImage
+                  videoUrl={sharedPostCard.videoUrl}
+                  videoThumbnailUrl={sharedPostCard.sourcePost?.video_thumbnail_url ?? null}
+                  style={StyleSheet.absoluteFill}
+                  recyclingKey={sharedPostCard.videoUrl}
+                />
+              ) : null}
+
+              {sharedPostCard.videoUrl ? (
+                <View
+                  style={{
+                    ...StyleSheet.absoluteFill,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                  pointerEvents="none"
+                >
+                  <View
+                    style={{
+                      width: 52,
+                      height: 52,
+                      borderRadius: 26,
+                      backgroundColor: 'rgba(0,0,0,0.52)',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Ionicons name="play" size={24} color="#FFFFFF" style={{ marginLeft: 3 }} />
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={styles.sharedCardScrim} pointerEvents="none">
+                <Svg width="100%" height="100%" preserveAspectRatio="none">
+                  <Defs>
+                    <LinearGradient id="studio-shared-card-grad" x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0" stopColor="#000000" stopOpacity="0" />
+                      <Stop offset="0.45" stopColor="#000000" stopOpacity="0.18" />
+                      <Stop offset="1" stopColor="#000000" stopOpacity="0.72" />
+                    </LinearGradient>
+                  </Defs>
+                  <Rect x="0" y="0" width="100%" height="100%" fill="url(#studio-shared-card-grad)" />
+                </Svg>
+              </View>
+
+              <View style={styles.sharedCardTopRow} pointerEvents="box-none">
+                <View style={styles.sharedCardPill}>
+                  <Text style={styles.sharedCardPillText}>Shared to Studio</Text>
+                </View>
+
+                <View style={styles.sharedCardTopActions} pointerEvents="box-none">
+                  <TouchableOpacity
+                    style={styles.sharedCardCloseBtn}
+                    onPress={() => {
+                      const targetUri = sharedPostCard.videoUrl ?? sharedPostCard.imageUrl;
+                      setSharedPostCard(null);
+                      if (targetUri) {
+                        setAttachments((prev) => prev.filter((a) => a.uri !== targetUri));
+                      }
+                    }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove shared media"
+                  >
+                    <Ionicons name="close" size={16} color="#FFFFFF" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View style={styles.sharedCardBottom} pointerEvents="none">
+                <View style={styles.sharedCardAuthorRow}>
+                  <View style={styles.sharedCardAvatar}>
+                    {sharedPostCard.authorAvatarUrl ? (
+                      <Image
+                        source={{ uri: sharedPostCard.authorAvatarUrl }}
+                        style={StyleSheet.absoluteFill}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <Text style={styles.sharedCardAvatarText}>
+                        {authorLabel[0]?.toUpperCase() ?? 'U'}
+                      </Text>
+                    )}
+                  </View>
+                  <Text style={styles.sharedCardAuthorName} numberOfLines={1}>
+                    {authorLabel}
+                  </Text>
+                </View>
+                {sharedPostCard.caption ? (
+                  <Text style={styles.sharedCardCaption} numberOfLines={2}>
+                    {sharedPostCard.caption}
+                  </Text>
+                ) : null}
+              </View>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
+    return (
       <View style={styles.emptyWrap}>
         <View
           style={[
@@ -1714,13 +2365,26 @@ export function AIStudioScreen() {
         </View>
         <Text style={[styles.emptyTitle, { color: colors.text }]}>How can we help?</Text>
       </View>
-    ),
-    [isDark, colors],
-  );
+    );
+  }, [
+    colors,
+    hideSharedCardPhoto,
+    isDark,
+    isStudioVideoFullViewOpen,
+    measureSharedCardRect,
+    openFullViewVideo,
+    sharedHeroPostId,
+    sharedPostCard,
+    sharedVideoMuted,
+    turns.length,
+    user?.id,
+    windowHeight,
+    windowWidth,
+  ]);
 
   // ── Render ───────────────────────────────────────────────────────────────
-  const headerTint = isDark ? 'rgba(15,15,22,0.55)' : 'rgba(255,255,255,0.72)';
-  const blurIntensity = Platform.OS === 'android' ? 22 : isDark ? 48 : 62;
+  const headerTint = isDark ? 'rgba(15,15,22,0.52)' : 'rgba(255,255,255,0.68)';
+  const blurIntensity = Platform.OS === 'android' ? 35 : isDark ? 58 : 72;
   /** iOS lifts the dock by keyboard height; Android `resize` already shrinks the window. */
   const keyboardLift = Platform.OS === 'ios' ? keyboardHeight : 0;
   /** Space below list content so the composer never covers the last line — no extra viewport filler. */
@@ -1754,60 +2418,6 @@ export function AIStudioScreen() {
   return (
     <View style={[styles.root, { backgroundColor: chatCanvasBg }]}>
       <View style={styles.flex1}>
-        {/* Header — glass strip */}
-        <View style={[styles.headerShell, { borderBottomColor: colors.border, borderBottomWidth: StyleSheet.hairlineWidth }]}>
-          <BlurView
-            tint={isDark ? 'dark' : 'light'}
-            intensity={blurIntensity}
-            style={StyleSheet.absoluteFill}
-          />
-          <View style={[styles.headerTintOverlay, { backgroundColor: headerTint }]} />
-          <View style={[styles.aiStudioMinimalHeaderRow, { paddingTop: insets.top + Spacing.sm }]}>
-            <View style={styles.aiStudioHeaderSideSlot}>
-              <TouchableOpacity
-                onPress={() => {
-                  Keyboard.dismiss();
-                  setModelPickerOpen(false);
-                  setAttachMenuOpen(false);
-                  setHelpGuideOpen(false);
-                  setHistoryOpen(true);
-                }}
-                style={[styles.headerHamburgerBtn, { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)' }]}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                accessibilityRole="button"
-                accessibilityLabel="Chats menu"
-                accessibilityHint="Open past conversations"
-              >
-                <Ionicons name="menu" size={28} color={colors.text} />
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.aiStudioHeaderCenter} pointerEvents="box-none">
-              <FlipHeaderTitle />
-            </View>
-
-            <View style={styles.aiStudioHeaderSideSlot}>
-              <TouchableOpacity
-                onPress={() => {
-                  Keyboard.dismiss();
-                  setModelPickerOpen(false);
-                  setAttachMenuOpen(false);
-                  setHelpGuideOpen(true);
-                }}
-                style={[styles.headerHamburgerBtn, { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)' }]}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-                accessibilityRole="button"
-                accessibilityLabel="Help"
-                accessibilityHint="What you can do in AI Studio"
-              >
-                <Ionicons name="help-circle-outline" size={26} color={colors.text} />
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-
-        {turns.length === 0 ? <AiStudioLatestModelsCarousel isDark={isDark} /> : null}
-
         {/* Thread: latest exchange pinned to top; empty space below; scroll up for history */}
         <View style={[styles.flex1, { backgroundColor: chatCanvasBg }]}>
           <FlatList
@@ -1827,9 +2437,9 @@ export function AIStudioScreen() {
                   onLayout={
                     isLatest
                       ? (e) => {
-                          const h = Math.ceil(e.nativeEvent.layout.height);
-                          setLatestTurnHeight((prev) => (prev === h ? prev : h));
-                        }
+                        const h = Math.ceil(e.nativeEvent.layout.height);
+                        setLatestTurnHeight((prev) => (prev === h ? prev : h));
+                      }
                       : undefined
                   }
                 >
@@ -1854,10 +2464,11 @@ export function AIStudioScreen() {
             overScrollMode="always"
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+            scrollIndicatorInsets={{ top: studioHeaderHeight }}
             contentContainerStyle={[
               styles.listContent,
               turns.length === 0 && styles.listContentEmpty,
-              { paddingBottom: listPaddingBottom },
+              { paddingTop: studioHeaderHeight + Spacing.md, paddingBottom: listPaddingBottom },
             ]}
             onScroll={handleListScroll}
             scrollEventThrottle={16}
@@ -1899,6 +2510,91 @@ export function AIStudioScreen() {
               <Ionicons name="chevron-down" size={22} color={colors.textSecondary} />
             </TouchableOpacity>
           ) : null}
+
+          {/* Floating Glass Header */}
+          <View style={styles.headerShell} pointerEvents="box-none">
+            <View style={[styles.aiStudioMinimalHeaderRow, { paddingTop: insets.top + Spacing.sm }]}>
+              <TouchableOpacity
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setModelPickerOpen(false);
+                  setAttachMenuOpen(false);
+                  setHelpGuideOpen(false);
+                  setHistoryOpen(true);
+                }}
+                activeOpacity={0.78}
+                style={[
+                  styles.headerGlassCircle,
+                  {
+                    backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+                  },
+                ]}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel="Chats menu"
+                accessibilityHint="Open past conversations"
+              >
+                <BlurView
+                  tint={isDark ? 'dark' : 'light'}
+                  intensity={Platform.OS === 'android' ? 28 : 52}
+                  style={StyleSheet.absoluteFill}
+                />
+                <View style={styles.headerTwoLineIcon}>
+                  <View style={[styles.headerTwoLineBar, { backgroundColor: colors.text }]} />
+                  <View style={[styles.headerTwoLineBar, { backgroundColor: colors.text }]} />
+                </View>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setAttachMenuOpen(false);
+                  setHelpGuideOpen(false);
+                  setModelPickerOpen(true);
+                }}
+                activeOpacity={0.75}
+                style={styles.headerModelDropdownBtn}
+                hitSlop={{ top: 10, bottom: 10, left: 6, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel={`Select AI model, currently ${modelSelectionSummary}`}
+              >
+                <Text style={[styles.headerModelTitle, { color: colors.text }]} numberOfLines={1}>
+                  {modelSelectionSummary}
+                </Text>
+                <Ionicons name="chevron-down" size={14} color={colors.textSecondary} />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setModelPickerOpen(false);
+                  setAttachMenuOpen(false);
+                  setHelpGuideOpen(true);
+                }}
+                activeOpacity={0.78}
+                style={[
+                  styles.headerGlassCircle,
+                  {
+                    backgroundColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+                  },
+                ]}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel="klencr help and options"
+              >
+                <BlurView
+                  tint={isDark ? 'dark' : 'light'}
+                  intensity={Platform.OS === 'android' ? 28 : 52}
+                  style={StyleSheet.absoluteFill}
+                />
+                <Image
+                  source={KLENCR_HEADER_LOGO}
+                  style={{ width: 28, height: 28 }}
+                  contentFit="contain"
+                />
+              </TouchableOpacity>
+            </View>
+          </View>
 
           <View
             onLayout={onComposerDockLayout}
@@ -1967,7 +2663,7 @@ export function AIStudioScreen() {
                   },
                 ]}
               >
-                {composerMediaAttachment ? (
+                {composerMediaAttachment && !sharedPostCard ? (
                   <AiStudioComposerMediaPreview
                     attachment={composerMediaAttachment}
                     isDark={isDark}
@@ -2040,10 +2736,10 @@ export function AIStudioScreen() {
                       { icon: 'attach-outline' as const, label: 'File', action: () => { setAttachMenuOpen(false); handlePickFile(); } },
                       ...(speechInputAvailable
                         ? [{
-                            icon: (isListening ? 'stop-circle-outline' : 'mic-outline') as 'stop-circle-outline' | 'mic-outline',
-                            label: isListening ? 'Stop' : 'Voice',
-                            action: () => { setAttachMenuOpen(false); void handleVoiceToggle(); },
-                          }]
+                          icon: (isListening ? 'stop-circle-outline' : 'mic-outline') as 'stop-circle-outline' | 'mic-outline',
+                          label: isListening ? 'Stop' : 'Voice',
+                          action: () => { setAttachMenuOpen(false); void handleVoiceToggle(); },
+                        }]
                         : []),
                     ].map(({ icon, label, action }) => (
                       <TouchableOpacity
@@ -2455,6 +3151,22 @@ export function AIStudioScreen() {
         onComplete={handleRewardedAdsComplete}
         onCancel={handleRewardedAdsCancel}
       />
+
+      {sharedPostCard?.imageUrl && !sharedPostCard.videoUrl ? (
+        <CachedImageViewer
+          visible={sharedViewerOpen}
+          uri={sharedPostCard.imageUrl}
+          postId={sharedHeroPostId}
+          initialAspectRatio={sharedImageAspect}
+          onViewerShown={() => setHideSharedCardPhoto(true)}
+          onBeforeClose={() => setHideSharedCardPhoto(false)}
+          onRequestClose={() => {
+            setHideSharedCardPhoto(false);
+            setSharedViewerOpen(false);
+          }}
+          HeaderComponent={SharedViewerHeader}
+        />
+      ) : null}
     </View>
   );
 }
@@ -2486,9 +3198,13 @@ const styles = StyleSheet.create({
     elevation: 5,
   },
 
-  // Header — layered blur + tint
+  // Header — floating glass pills over soft blur/gradient fade
   headerShell: {
-    position: 'relative',
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
     overflow: 'hidden',
   },
   headerTintOverlay: {
@@ -2497,9 +3213,58 @@ const styles = StyleSheet.create({
   aiStudioMinimalHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.lg,
-    paddingBottom: Spacing.sm,
+    paddingHorizontal: Spacing.md + 2,
+    paddingBottom: Spacing.md,
+  },
+  headerGlassCircle: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  headerTwoLineIcon: {
+    width: 17,
+    gap: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTwoLineBar: {
+    width: 17,
+    height: 1.8,
+    borderRadius: 1,
+  },
+  headerModelDropdownBtn: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    marginHorizontal: Spacing.sm,
+    paddingVertical: 6,
+  },
+  headerModelTitle: {
+    fontSize: 17,
+    fontWeight: '600',
+    letterSpacing: -0.25,
+    flexShrink: 1,
+  },
+  headerGlassCapsule: {
+    height: 42,
+    borderRadius: 21,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 6,
+    gap: 2,
+    overflow: 'hidden',
+  },
+  headerCapsuleAction: {
+    width: 38,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   aiStudioHeaderSideSlot: {
     width: 44,
@@ -2744,6 +3509,160 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: Spacing.xl,
     paddingVertical: Spacing.xxl,
+  },
+  sharedEmptyWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.md,
+    paddingBottom: Spacing.xs,
+  },
+  sharedCardShadow: {
+    borderRadius: 24,
+    borderCurve: 'continuous',
+    backgroundColor: '#12121A',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 14 },
+    shadowRadius: 24,
+    elevation: 12,
+  },
+  sharedCardRoot: {
+    flex: 1,
+    borderRadius: 24,
+    borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    backgroundColor: '#12121A',
+  },
+  sharedCardScrim: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: '52%',
+  },
+  sharedCardTopRow: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sharedCardTopActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sharedVideoModalRoot: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  sharedVideoModalClose: {
+    position: 'absolute',
+    right: 12,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(0,0,0,0.52)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sharedCardPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(108,92,231,0.82)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  sharedCardPillText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  sharedCardCloseBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.52)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.25)',
+  },
+  sharedCardBottom: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    bottom: 14,
+    gap: 6,
+  },
+  sharedCardAuthorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sharedCardAvatar: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: '#6C5CE7',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sharedCardAvatarText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  sharedCardAuthorName: {
+    color: 'rgba(255,255,255,0.9)',
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  sharedCardCaption: {
+    color: 'rgba(255,255,255,0.82)',
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  sharedTextCardShadow: {
+    borderRadius: 24,
+    borderCurve: 'continuous',
+    shadowOffset: { width: 0, height: 12 },
+    shadowRadius: 20,
+    elevation: 10,
+  },
+  sharedTextCardRoot: {
+    borderRadius: 24,
+    borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 16,
+    gap: 12,
+  },
+  sharedTextCardTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sharedTextCardBody: {
+    fontSize: 16,
+    lineHeight: 23,
+    fontWeight: '600',
+  },
+  sharedTextCardAuthorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   emptyIconPlate: {
     width: 72,

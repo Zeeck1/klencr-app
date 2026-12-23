@@ -13,6 +13,7 @@ import { SmartFeedPreferencesProvider } from './app/contexts/SmartFeedPreference
 import { AuthProvider } from './app/contexts/AuthContext';
 import { AppNavigator } from './app/navigation/AppNavigator';
 import { PremiumBlueMarkInfoProvider } from './app/components/PremiumBlueMarkInfoModal';
+import { useAppUsageTimeTracker } from './app/hooks/useAppUsageTimeTracker';
 import { warmVideoSubsystem } from './app/lib/videoPrefetch';
 import { toastConfig } from './app/lib/toastConfig';
 import { configurePushNotificationHandler } from './app/lib/pushNotifications';
@@ -25,6 +26,7 @@ warmVideoSubsystem();
 
 function AppContent() {
   const { isDark } = useTheme();
+  useAppUsageTimeTracker();
 
   return (
     <GestureHandlerRootView style={styles.container}>

@@ -723,6 +723,7 @@ export function SmartFeedFullViewVideoSheet({
                 onUserPress={onOpenUserProfile}
                 onOpenComments={openAdvices}
                 onOpenAiResponses={openAiResponses}
+                onDismissFullView={finishCloseOnJS}
                 onPostUpdated={updatePost}
                 onDeleted={handleDeleted}
                 onAuthorBlocked={handleAuthorBlocked}

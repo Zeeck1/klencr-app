@@ -3,6 +3,7 @@ import { View, Text, TouchableOpacity, StyleSheet, useWindowDimensions } from 'r
 import { REACTIONS, type ReactionType } from '../types/models';
 import type { ReactionCounts } from '../types/database';
 import { toggleReaction } from '../lib/api';
+import { triggerSelectionHaptic } from '../lib/haptics';
 import { emitPostReactionChanged } from '../lib/postActions';
 import { useTheme } from '../contexts/ThemeContext';
 import { Spacing, FontSize, BorderRadius, type ThemeColors } from '../constants/theme';
@@ -12,10 +13,12 @@ interface ReactionBarProps {
   counts: ReactionCounts;
   userReaction?: ReactionType | string | null;
   onReactionChange?: (detail: { counts: ReactionCounts; userReaction: string | null }) => void;
-  /** Light pills on dark immersive backgrounds (e.g. video scroll). `overlay` = no button backgrounds (image viewer). */
-  variant?: 'default' | 'dark' | 'compact' | 'media' | 'overlay';
+  /** Light pills on dark immersive backgrounds (e.g. video scroll). `overlay` = no button backgrounds (image viewer). `circle` = 40x40 circular icon buttons with count badge. */
+  variant?: 'default' | 'dark' | 'compact' | 'media' | 'overlay' | 'circle';
   /** Evenly distribute reaction buttons across the full row width (video detail). */
   fullWidth?: boolean;
+  /** Force dark-glass circular buttons (e.g. over full-screen dark video). */
+  darkSurface?: boolean;
 }
 
 function reactionAccent(colors: ThemeColors, type: ReactionType): string {
@@ -29,8 +32,9 @@ export function ReactionBar({
   onReactionChange,
   variant = 'default',
   fullWidth = false,
+  darkSurface = false,
 }: ReactionBarProps) {
-  const { colors } = useTheme();
+  const { colors, isDark: themeIsDark } = useTheme();
   const { width: screenWidth } = useWindowDimensions();
   const [localCounts, setLocalCounts] = useState<ReactionCounts>(counts);
   const [localReaction, setLocalReaction] = useState<string | null>(userReaction ?? null);
@@ -46,6 +50,7 @@ export function ReactionBar({
 
   const handlePress = async (type: ReactionType) => {
     if (busy) return;
+    triggerSelectionHaptic();
     setBusy(true);
     const wasSelected = localReaction === type;
     const nextReaction = wasSelected ? null : type;
@@ -75,6 +80,7 @@ export function ReactionBar({
   };
 
   const isOverlay = variant === 'overlay';
+  const isCircle = variant === 'circle';
   const isDark = variant === 'dark' || isOverlay;
   const isMedia = variant === 'media';
   const isCompact = variant === 'compact' || isMedia;
@@ -86,6 +92,89 @@ export function ReactionBar({
   const btnPadV = spread ? (isSmallScreen ? 5 : 6) : isMedia ? 4 : isCompact ? 6 : Spacing.sm;
   const btnMinH = spread ? (isSmallScreen ? 34 : 38) : isMedia ? 32 : isCompact ? 38 : undefined;
   const rowGap = spread ? (isSmallScreen ? 4 : 6) : isMedia ? 3 : isCompact ? 4 : Spacing.sm;
+
+  if (isCircle) {
+    const useDarkGlass = darkSurface || themeIsDark;
+    return (
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        {REACTIONS.map((r) => {
+          const isActive = localReaction === r.type;
+          const count = localCounts[r.type];
+          return (
+            <TouchableOpacity
+              key={r.type}
+              onPress={() => handlePress(r.type)}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel={`${r.label}, ${count} reactions${isActive ? ', selected' : ''}`}
+              accessibilityHint={`React with ${r.label}`}
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 20,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: isActive
+                  ? colors.primary + (darkSurface ? '55' : '22')
+                  : darkSurface
+                    ? 'rgba(0,0,0,0.44)'
+                    : useDarkGlass
+                      ? 'rgba(255,255,255,0.1)'
+                      : colors.surface,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: isActive
+                  ? darkSurface
+                    ? 'rgba(196,181,253,0.78)'
+                    : colors.primary + '66'
+                  : darkSurface
+                    ? 'rgba(255,255,255,0.2)'
+                    : useDarkGlass
+                      ? 'rgba(255,255,255,0.18)'
+                      : colors.borderLight,
+                shadowColor: '#000',
+                shadowOffset: { width: 0, height: 3 },
+                shadowOpacity: darkSurface ? 0.26 : 0.12,
+                shadowRadius: 6,
+                elevation: 3,
+                overflow: 'visible',
+              }}
+            >
+              <Text style={{ fontSize: 19 }}>{r.emoji}</Text>
+              {count > 0 ? (
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: -3,
+                    right: -3,
+                    minWidth: 18,
+                    height: 18,
+                    borderRadius: 9,
+                    paddingHorizontal: 4,
+                    backgroundColor: colors.primary,
+                    borderWidth: 1.5,
+                    borderColor: '#FFFFFF',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: '#FFFFFF',
+                      fontSize: 9,
+                      fontWeight: '800',
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {count > 99 ? '99+' : count}
+                  </Text>
+                </View>
+              ) : null}
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    );
+  }
 
   return (
     <View
@@ -99,7 +188,90 @@ export function ReactionBar({
         const isActive = localReaction === r.type;
         const count = localCounts[r.type];
         const accent = reactionAccent(colors, r.type);
-        return (
+        if (isCircle) {
+    const useDarkGlass = darkSurface || themeIsDark;
+    return (
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        {REACTIONS.map((r) => {
+          const isActive = localReaction === r.type;
+          const count = localCounts[r.type];
+          return (
+            <TouchableOpacity
+              key={r.type}
+              onPress={() => handlePress(r.type)}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel={`${r.label}, ${count} reactions${isActive ? ', selected' : ''}`}
+              accessibilityHint={`React with ${r.label}`}
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 20,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: isActive
+                  ? colors.primary + (darkSurface ? '55' : '22')
+                  : darkSurface
+                    ? 'rgba(0,0,0,0.44)'
+                    : useDarkGlass
+                      ? 'rgba(255,255,255,0.1)'
+                      : colors.surface,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: isActive
+                  ? darkSurface
+                    ? 'rgba(196,181,253,0.78)'
+                    : colors.primary + '66'
+                  : darkSurface
+                    ? 'rgba(255,255,255,0.2)'
+                    : useDarkGlass
+                      ? 'rgba(255,255,255,0.18)'
+                      : colors.borderLight,
+                shadowColor: '#000',
+                shadowOffset: { width: 0, height: 3 },
+                shadowOpacity: darkSurface ? 0.26 : 0.12,
+                shadowRadius: 6,
+                elevation: 3,
+                overflow: 'visible',
+              }}
+            >
+              <Text style={{ fontSize: 19 }}>{r.emoji}</Text>
+              {count > 0 ? (
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: -3,
+                    right: -3,
+                    minWidth: 18,
+                    height: 18,
+                    borderRadius: 9,
+                    paddingHorizontal: 4,
+                    backgroundColor: colors.primary,
+                    borderWidth: 1.5,
+                    borderColor: '#FFFFFF',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: '#FFFFFF',
+                      fontSize: 9,
+                      fontWeight: '800',
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {count > 99 ? '99+' : count}
+                  </Text>
+                </View>
+              ) : null}
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+    );
+  }
+
+  return (
           <TouchableOpacity
             key={r.type}
             onPress={() => handlePress(r.type)}

@@ -2,6 +2,7 @@ import React, { memo } from 'react';
 import { TouchableOpacity, View, Text, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../contexts/ThemeContext';
+import { triggerLightHaptic } from '../lib/haptics';
 import { BorderRadius, FontSize, Spacing } from '../constants/theme';
 
 type SmartFeedAdviceToggleProps = {
@@ -23,7 +24,10 @@ function SmartFeedAdviceToggleComponent({
 
   return (
     <TouchableOpacity
-      onPress={onPress}
+      onPress={() => {
+        triggerLightHaptic();
+        onPress();
+      }}
       activeOpacity={0.78}
       accessibilityRole="button"
       accessibilityLabel={`Advices, ${adviceCount}${active ? ', showing section' : ', tap to show section'}`}

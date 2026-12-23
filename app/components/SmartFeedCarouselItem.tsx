@@ -115,9 +115,19 @@ function SmartFeedCarouselItemComponent({
   }, [index, pageWidth, scrollX]);
 
   const isTextSingle = postType === 'text' && !isTextQuad;
+  const isMediaSingle = !isTextQuad && postType != null;
   const maxCardHeight = slideHeight - cardOffsetY - cardBottom;
   const cardFrame = useMemo(() => resolveSmartFeedCardFrameLayout(screenWidth), [screenWidth]);
   const { cardContentWidth, cardHorizontalInset, isTablet } = cardFrame;
+  const mediaCardHeight = isMediaSingle
+    ? Math.min(
+      maxCardHeight,
+      Math.max(
+        Math.min(maxCardHeight, 400),
+        Math.round(Math.min(maxCardHeight * 0.78, cardContentWidth * 1.35)),
+      ),
+    )
+    : undefined;
   const innerWidth = cardContentWidth;
   const cardFrameLayoutStyle = useMemo(
     () => ({
@@ -125,9 +135,9 @@ function SmartFeedCarouselItemComponent({
       maxWidth: cardContentWidth,
       width: cardContentWidth,
       alignSelf: 'center' as const,
-      ...(isTablet && !isTextSingle ? { flex: 1, maxHeight: maxCardHeight } : null),
+      ...(isTablet && !isMediaSingle ? { flex: 1, maxHeight: maxCardHeight } : null),
     }),
-    [cardHorizontalInset, cardContentWidth, isTablet, isTextSingle, maxCardHeight],
+    [cardHorizontalInset, cardContentWidth, isTablet, isMediaSingle, maxCardHeight],
   );
   const [smartFeedExpanded, setSmartFeedExpanded] = useState(false);
   const openAdvicesRef = useRef<(() => void) | null>(null);
@@ -147,6 +157,11 @@ function SmartFeedCarouselItemComponent({
   } | null>(null);
   const overscrollAdviceFiredRef = useRef(false);
   const overscrollResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const photoCaptionScrollLockedRef = useRef(false);
+
+  const handlePhotoCaptionScrollLockChange = useCallback((locked: boolean) => {
+    photoCaptionScrollLockedRef.current = locked;
+  }, []);
 
   const clearOverscrollResetTimer = useCallback(() => {
     if (overscrollResetTimerRef.current) {
@@ -187,7 +202,7 @@ function SmartFeedCarouselItemComponent({
 
   const handleOuterScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (!canScrollDownToAdvice) return;
+      if (!canScrollDownToAdvice || photoCaptionScrollLockedRef.current) return;
       const y = e.nativeEvent.contentOffset.y;
       if (y > 28 && !overscrollAdviceFiredRef.current) {
         overscrollAdviceFiredRef.current = true;
@@ -214,8 +229,9 @@ function SmartFeedCarouselItemComponent({
 
   if (!resolvedPost) return null;
 
-  /** All text-only cards stay centered until AI or Advices opens. */
+  /** All text-only cards (until AI/Advices opens) and photo/video cards stay vertically centered. */
   const textCardCentered = isTextSingle && !smartFeedExpanded;
+  const cardCentered = textCardCentered || isMediaSingle;
 
   return (
     <Animated.View style={[styles.page, { width: pageWidth, height: slideHeight }]}>
@@ -231,7 +247,7 @@ function SmartFeedCarouselItemComponent({
         onScrollEndDrag={canScrollDownToAdvice ? handleOuterScrollEndDrag : undefined}
         contentContainerStyle={[
           styles.pageScrollContent,
-          textCardCentered
+          cardCentered
             ? {
               paddingTop: cardOffsetY,
               paddingBottom: cardBottom,
@@ -251,63 +267,87 @@ function SmartFeedCarouselItemComponent({
         <Animated.View
           style={[
             styles.cardFrame,
-            isTextSingle ? styles.cardFrameText : styles.cardFrameFill,
-            textCardCentered
-              ? {
-                ...cardFrameLayoutStyle,
-                maxHeight: maxCardHeight,
-              }
-              : {
-                ...cardFrameLayoutStyle,
-                maxHeight: maxCardHeight,
-              },
+            isMediaSingle ? styles.cardFramePhoto : styles.cardFrameFill,
+            {
+              ...cardFrameLayoutStyle,
+              ...(mediaCardHeight != null ? { height: mediaCardHeight + 52 } : null),
+              maxHeight: maxCardHeight,
+            },
             animatedCardStyle,
           ]}
         >
-          <SmartFeedCardShell
-            postType={postType}
-            variant={postType === 'video' || postType === 'photo' ? 'video' : postType}
-            contentSized={isTextSingle}
-          >
-            {isTextQuad && textPosts ? (
-              <SmartFeedTextQuadSlide
-                key={`quad-${textPosts.map((entry) => entry.id).join(':')}`}
-                posts={textPosts}
-                screenWidth={innerWidth}
-                maxCardHeight={maxCardHeight}
-                viewerUserId={viewerUserId}
-                onOpenGridPost={onOpenGridPost ?? onPostPressId}
-                onUserPress={onUserPress}
-                onToggleTextQuad={onToggleTextQuad}
-              />
-            ) : (
-              <SmartFeedSlide
-                key={`single-${resolvedPost.id}`}
-                post={resolvedPost}
-                index={index}
-                screenWidth={innerWidth}
-                screenHeight={screenHeight}
-                contentPaddingTop={Spacing.sm}
-                bottomInset={0}
-                contentSized={isTextSingle}
-                maxCardHeight={isTextSingle ? maxCardHeight : undefined}
-                mediaLayout={mediaLayout}
-                leaderboardRank={leaderboardRank}
-                viewerUserId={viewerUserId}
-                onPostPressId={onPostPressId}
-                onVideoTapId={onVideoTapId}
-                onUserPress={onUserPress}
-                onDeleted={onDeleted}
-                onAuthorBlocked={onAuthorBlocked}
-                onOpenInsights={onOpenInsights}
-                smartSlideTextQuadActive={textQuadActive}
-                onToggleTextQuad={onToggleTextQuad}
-                onSmartFeedExpandedChange={handleSmartFeedExpandedChange}
-                smartFeedTopAligned={smartFeedExpanded}
-                openAdvicesRef={openAdvicesRef}
-              />
-            )}
-          </SmartFeedCardShell>
+          {isMediaSingle ? (
+            <SmartFeedSlide
+              key={`single-${resolvedPost.id}`}
+              post={resolvedPost}
+              index={index}
+              screenWidth={innerWidth}
+              screenHeight={screenHeight}
+              contentPaddingTop={Spacing.sm}
+              bottomInset={0}
+              contentSized={false}
+              mediaLayout={mediaLayout}
+              leaderboardRank={leaderboardRank}
+              viewerUserId={viewerUserId}
+              onPostPressId={onPostPressId}
+              onVideoTapId={onVideoTapId}
+              onUserPress={onUserPress}
+              onDeleted={onDeleted}
+              onAuthorBlocked={onAuthorBlocked}
+              onOpenInsights={onOpenInsights}
+              smartSlideTextQuadActive={textQuadActive}
+              onToggleTextQuad={onToggleTextQuad}
+              onSmartFeedExpandedChange={handleSmartFeedExpandedChange}
+              smartFeedTopAligned={smartFeedExpanded}
+              openAdvicesRef={openAdvicesRef}
+              onPhotoCaptionScrollLockChange={handlePhotoCaptionScrollLockChange}
+            />
+          ) : (
+            <SmartFeedCardShell
+              postType={postType}
+              variant={postType === 'video' ? 'video' : postType}
+              contentSized={isTextSingle}
+            >
+              {isTextQuad && textPosts ? (
+                <SmartFeedTextQuadSlide
+                  key={`quad-${textPosts.map((entry) => entry.id).join(':')}`}
+                  posts={textPosts}
+                  screenWidth={innerWidth}
+                  maxCardHeight={maxCardHeight}
+                  viewerUserId={viewerUserId}
+                  onOpenGridPost={onOpenGridPost ?? onPostPressId}
+                  onUserPress={onUserPress}
+                  onToggleTextQuad={onToggleTextQuad}
+                />
+              ) : (
+                <SmartFeedSlide
+                  key={`single-${resolvedPost.id}`}
+                  post={resolvedPost}
+                  index={index}
+                  screenWidth={innerWidth}
+                  screenHeight={screenHeight}
+                  contentPaddingTop={Spacing.sm}
+                  bottomInset={0}
+                  contentSized={isTextSingle}
+                  maxCardHeight={isTextSingle ? maxCardHeight : undefined}
+                  mediaLayout={mediaLayout}
+                  leaderboardRank={leaderboardRank}
+                  viewerUserId={viewerUserId}
+                  onPostPressId={onPostPressId}
+                  onVideoTapId={onVideoTapId}
+                  onUserPress={onUserPress}
+                  onDeleted={onDeleted}
+                  onAuthorBlocked={onAuthorBlocked}
+                  onOpenInsights={onOpenInsights}
+                  smartSlideTextQuadActive={textQuadActive}
+                  onToggleTextQuad={onToggleTextQuad}
+                  onSmartFeedExpandedChange={handleSmartFeedExpandedChange}
+                  smartFeedTopAligned={smartFeedExpanded}
+                  openAdvicesRef={openAdvicesRef}
+                />
+              )}
+            </SmartFeedCardShell>
+          )}
         </Animated.View>
       </SmartFeedCardPullRefreshScroll>
     </Animated.View>
@@ -327,6 +367,9 @@ const styles = StyleSheet.create({
   cardFrame: {},
   cardFrameFill: {
     flex: 1,
+  },
+  cardFramePhoto: {
+    alignSelf: 'center',
   },
   cardFrameText: {
     alignSelf: 'stretch',

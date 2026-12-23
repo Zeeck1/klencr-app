@@ -23,7 +23,7 @@ type Options = {
 export function useActiveVideoCard(
   ref: React.RefObject<View | null>,
   id: string,
-  { enabled = true, intervalMs = 80 }: Options = {},
+  { enabled = true, intervalMs = 320 }: Options = {},
 ) {
   const [isActive, setIsActive] = useState(false);
   const mountedRef = useRef(true);
@@ -40,6 +40,7 @@ export function useActiveVideoCard(
     }
 
     const measure = () => {
+      if (AppState.currentState !== 'active') return;
       const node = ref.current;
       if (!node) return;
       node.measureInWindow((x, y, width, height) => {

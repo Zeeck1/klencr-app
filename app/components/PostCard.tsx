@@ -1202,6 +1202,8 @@ function PostCardComponent({
         <CachedImageViewer
           visible={imageViewerVisible}
           uri={post.image_url}
+          postId={post.id}
+          initialAspectRatio={imageNatural ? imageNatural.w / imageNatural.h : undefined}
           onRequestClose={() => setImageViewerVisible(false)}
           HeaderComponent={ImageViewerHeader}
           FooterComponent={ImageViewerFooter}

@@ -16,6 +16,14 @@ export async function navigateFromPushNotification(
   navigation: NavigationProp<ParamListBase>,
   data: PushNotificationData,
 ): Promise<void> {
+  if (data.notificationId) {
+    void supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('id', data.notificationId)
+      .then(() => {});
+  }
+
   const type = data.type;
   if (!type) {
     navigation.navigate('Main', { screen: 'Notifications' });

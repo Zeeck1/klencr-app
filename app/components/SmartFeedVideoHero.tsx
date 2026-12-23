@@ -4,21 +4,43 @@ import {
   Text,
   TouchableOpacity,
   StyleSheet,
-  Animated,
   ActivityIndicator,
   Platform,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
+  Share,
 } from 'react-native';
+import { Image } from 'expo-image';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useNavigation } from '@react-navigation/native';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { VideoView } from 'expo-video';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
+import { formatDistanceToNow } from 'date-fns';
 import { VideoPosterImage } from './VideoPosterImage';
-import { SmartFeedMediaHeroControls } from './SmartFeedMediaHeroControls';
+import { SMART_FEED_GRID_TOGGLE_INSET } from './SmartFeedGridToggleButton';
+import { LeaderboardRankPill } from './LeaderboardRankPill';
+import { PremiumBlueMark } from './PremiumBlueMark';
+import { YouMark } from './YouMark';
+import { PostVisibilityIcon } from './PostVisibilityIcon';
+import { SurprisedPostTab } from './SurprisedPostTab';
+import { SmartFeedFollowLabel } from './SmartFeedFollowLabel';
+import { ExpandableTextSection } from './ExpandableTextSection';
+import { QuestionBodyWithHashtags } from './QuestionBodyWithHashtags';
+import { ReactionBar } from './ReactionBar';
+import { AiModelLogo } from './AiModelLogo';
+import { SmartFeedAdvicesSheet } from './SmartFeedAdvicesSheet';
 import {
   clearSmartFeedCardFirstFrame,
   emitSmartFeedCardFirstFrame,
   isSmartFeedStreamSuspended,
   setSmartFeedHeroRect,
+  toggleSmartFeedPhotoCleanMode,
   toggleSmartFeedVideoMuted,
+  useSmartFeedPhotoCleanMode,
   useSmartFeedVideoInFullView,
   useSmartFeedVideoIsActive,
   useSmartFeedVideoMuted,
@@ -27,20 +49,52 @@ import {
   type SmartFeedVideoResume,
 } from '../contexts/SmartFeedVideoActiveContext';
 import { useTheme } from '../contexts/ThemeContext';
+import { useLiveCommentCount } from '../hooks/useLiveCommentCount';
+import { useSavePost } from '../hooks/useSavePost';
+import { useSmartFeedAuthorFollow } from '../hooks/useSmartFeedAuthorFollow';
+import { usePostModerationActions } from '../hooks/usePostModerationActions';
 import { configureVideoAudioMode } from '../lib/videoPrefetch';
 import {
   buildCachedSmartFeedVideoSource,
   pauseOtherSharedVideoPlayers,
   useSharedVideoPlayer,
 } from '../lib/sharedVideoPlayerPool';
-import type { QuestionWithAnswers } from '../types/database';
-import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
 import {
-  SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
-  type SmartFeedPostMediaMetrics,
-} from '../lib/smartFeedMediaFrame';
+  fetchAiAnswerReactions,
+  getReactionCounts,
+  setPostReactionsHidden,
+} from '../lib/api';
+import {
+  confirmDeleteOwnPost,
+  getPostShareUrl,
+  subscribePostReactionChanged,
+} from '../lib/postActions';
+import { showAddedToCollectionsToast } from '../lib/collectionToast';
+import { decodeHtmlEntities, normalizeTextContent } from '../lib/decodeHtmlEntities';
+import { textExceedsLineLimit } from '../lib/textOverflow';
+import { triggerLightHaptic, triggerSelectionHaptic } from '../lib/haptics';
+import { SocialLabels } from '../constants/socialLabels';
+import { AI_MODEL_ORDER, MODEL_BRAND, type AiModelName } from '../types/models';
+import type { AiAnswer, QuestionWithAnswers, ReactionCounts } from '../types/database';
+import type { LeaderboardRank } from '../hooks/useLeaderboardRanks';
+import type { MainTabParamList } from '../navigation/types';
 import { SMART_FEED_MEDIA_OVERLAY } from '../lib/smartFeedMediaOverlay';
 import { BorderRadius, FontSize, Spacing } from '../constants/theme';
+
+const VIDEO_CARD_RADIUS = 28;
+const CAPTION_COLLAPSED_LINES = 2;
+const RAIL_BTN_SIZE = 40;
+const BELOW_ACTION_BTN_SIZE = 40;
+const BELOW_ACTION_ICON_SIZE = 20;
+const AI_LOGO_SIZE = 23;
+const AUTHOR_AVATAR_SIZE = 36;
+
+function sortAiAnswers(answers?: AiAnswer[]): AiAnswer[] {
+  if (!answers || answers.length === 0) return [];
+  return [...answers].sort(
+    (a, b) => AI_MODEL_ORDER.indexOf(a.model_name) - AI_MODEL_ORDER.indexOf(b.model_name),
+  );
+}
 
 const SPINNER_GRACE_MS = 380;
 
@@ -60,6 +114,7 @@ type SmartFeedCardNativePlayerProps = {
   muted: boolean;
   videoResume: SmartFeedVideoResume | null;
   onVideoTap?: (positionMs: number) => void;
+  hideMuteButton?: boolean;
 };
 
 /**
@@ -78,6 +133,7 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
   muted,
   videoResume,
   onVideoTap,
+  hideMuteButton = false,
 }: SmartFeedCardNativePlayerProps) {
   const { colors } = useTheme();
   const isActiveRef = useRef(isActive);
@@ -408,19 +464,21 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
         />
       )}
 
-      <TouchableOpacity
-        style={styles.heroMuteBtn}
-        onPress={handleToggleMute}
-        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        accessibilityRole="button"
-        accessibilityLabel={muted ? 'Unmute' : 'Mute'}
-      >
-        <Ionicons
-          name={muted ? 'volume-mute' : 'volume-high'}
-          size={SMART_FEED_MEDIA_OVERLAY.iconGlyphSize}
-          color={SMART_FEED_MEDIA_OVERLAY.iconColor}
-        />
-      </TouchableOpacity>
+      {!hideMuteButton ? (
+        <TouchableOpacity
+          style={styles.heroMuteBtn}
+          onPress={handleToggleMute}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          accessibilityRole="button"
+          accessibilityLabel={muted ? 'Unmute' : 'Mute'}
+        >
+          <Ionicons
+            name={muted ? 'volume-mute' : 'volume-high'}
+            size={SMART_FEED_MEDIA_OVERLAY.iconGlyphSize}
+            color={SMART_FEED_MEDIA_OVERLAY.iconColor}
+          />
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 });
@@ -428,67 +486,288 @@ const SmartFeedCardNativePlayer = memo(function SmartFeedCardNativePlayer({
 type SmartFeedVideoHeroProps = {
   post: QuestionWithAnswers;
   width: number;
-  metrics: SmartFeedPostMediaMetrics;
-  scrollY: Animated.Value | Animated.AnimatedInterpolation<number>;
+  viewerUserId?: string;
+  onUserPress?: (userId: string) => void;
+  onDeleted?: (postId: string) => void;
+  onAuthorBlocked?: (authorId: string) => void;
+  onOpenInsights?: (postId: string) => void;
   onVideoTap?: (positionMs: number) => void;
-  onOpenPostMenu?: () => void;
-  onToggleGrid?: () => void;
-  gridActive?: boolean;
   leaderboardRank?: LeaderboardRank;
+  onCaptionScrollLockChange?: (locked: boolean) => void;
+  openAdvicesRef?: React.MutableRefObject<(() => void) | null>;
 };
 
 function SmartFeedVideoHeroComponent({
   post,
-  width,
-  metrics,
-  scrollY,
+  width: _width,
+  viewerUserId,
+  onUserPress,
+  onDeleted,
+  onAuthorBlocked,
+  onOpenInsights,
   onVideoTap,
-  onOpenPostMenu,
-  onToggleGrid,
-  gridActive = false,
   leaderboardRank,
+  onCaptionScrollLockChange,
+  openAdvicesRef,
 }: SmartFeedVideoHeroProps) {
+  const insets = useSafeAreaInsets();
+  const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
+  const { colors, isDark } = useTheme();
   const isActive = useSmartFeedVideoIsActive(post.id);
   const inFullView = useSmartFeedVideoInFullView(post.id);
   const videoResume = useSmartFeedVideoResume(post.id);
   const muted = useSmartFeedVideoMuted();
-  const heroBoxRef = useRef<React.ComponentRef<typeof View>>(null);
-  // Only the active card ± 1 keeps a native player mounted; other cards show the
-  // poster frame. Prevents iOS AVPlayer / Android MediaCodec exhaustion while pre-buffering neighbors.
   const shouldMountPlayer = useSmartFeedVideoShouldMount(post.id);
-  const scrimGradientId = `smart-feed-video-scrim-${post.id}`;
+  const cleanMode = useSmartFeedPhotoCleanMode();
 
-  const minScale = metrics.minOuterHeight / metrics.maxOuterHeight;
+  const [localReactionCounts, setLocalReactionCounts] = useState<ReactionCounts>(
+    post.reaction_counts,
+  );
+  const [localUserReaction, setLocalUserReaction] = useState(post.user_reaction ?? null);
+  const [captionExpanded, setCaptionExpanded] = useState(false);
+  const [captionHasOverflow, setCaptionHasOverflow] = useState(false);
+  const [sheetVisible, setSheetVisible] = useState(false);
+  const [sheetTab, setSheetTab] = useState<'advice' | 'ai_responses'>('advice');
+  const [sheetModel, setSheetModel] = useState<AiModelName | null>(null);
+  const [aiReactionTotals, setAiReactionTotals] = useState<Record<string, number>>({});
+  const [postMenuVisible, setPostMenuVisible] = useState(false);
+  const [reactionsHidden, setReactionsHidden] = useState(Boolean(post.reactions_hidden));
+  const [menuBusy, setMenuBusy] = useState(false);
 
-  const mediaScale = useMemo(
-    () =>
-      scrollY.interpolate({
-        inputRange: [0, metrics.collapseDistance],
-        outputRange: [1, minScale],
-        extrapolate: 'clamp',
-      }),
-    [metrics.collapseDistance, minScale, scrollY],
+  const heroBoxRef = useRef<React.ComponentRef<typeof View>>(null);
+  const captionLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shareDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const lockCaptionScroll = useCallback(() => {
+    if (captionLockTimerRef.current) {
+      clearTimeout(captionLockTimerRef.current);
+      captionLockTimerRef.current = null;
+    }
+    onCaptionScrollLockChange?.(true);
+  }, [onCaptionScrollLockChange]);
+
+  const unlockCaptionScrollSoon = useCallback(() => {
+    if (captionLockTimerRef.current) {
+      clearTimeout(captionLockTimerRef.current);
+    }
+    captionLockTimerRef.current = setTimeout(() => {
+      captionLockTimerRef.current = null;
+      onCaptionScrollLockChange?.(false);
+    }, 280);
+  }, [onCaptionScrollLockChange]);
+
+  useEffect(() => {
+    return () => {
+      if (captionLockTimerRef.current) {
+        clearTimeout(captionLockTimerRef.current);
+        captionLockTimerRef.current = null;
+      }
+      if (shareDelayTimerRef.current) {
+        clearTimeout(shareDelayTimerRef.current);
+        shareDelayTimerRef.current = null;
+      }
+      onCaptionScrollLockChange?.(false);
+    };
+  }, [onCaptionScrollLockChange]);
+
+  useEffect(() => {
+    if (captionExpanded) {
+      lockCaptionScroll();
+    } else {
+      unlockCaptionScrollSoon();
+    }
+  }, [captionExpanded, lockCaptionScroll, unlockCaptionScrollSoon]);
+
+  useEffect(() => {
+    setCaptionExpanded(false);
+    setCaptionHasOverflow(false);
+    setReactionsHidden(Boolean(post.reactions_hidden));
+  }, [post.id, post.reactions_hidden]);
+
+  useEffect(() => {
+    setLocalReactionCounts(post.reaction_counts);
+    setLocalUserReaction(post.user_reaction ?? null);
+  }, [post.reaction_counts, post.user_reaction]);
+
+  useEffect(() => {
+    return subscribePostReactionChanged((patch) => {
+      if (patch.postId !== post.id) return;
+      setLocalReactionCounts(patch.reaction_counts);
+      setLocalUserReaction(patch.user_reaction);
+    });
+  }, [post.id]);
+
+  const sortedAnswers = useMemo(() => sortAiAnswers(post.ai_answers), [post.ai_answers]);
+
+  useEffect(() => {
+    const ids = sortedAnswers.map((a) => a.id).filter(Boolean);
+    if (ids.length === 0) {
+      setAiReactionTotals({});
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      fetchAiAnswerReactions(ids)
+        .then((map) => {
+          if (cancelled) return;
+          const next: Record<string, number> = {};
+          for (const id of ids) {
+            const c = map[id]?.counts;
+            next[id] = (c?.funny ?? 0) + (c?.smart ?? 0) + (c?.god ?? 0);
+          }
+          setAiReactionTotals(next);
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    }, 240);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [post.id, sortedAnswers]);
+
+  const handleReactionChanged = useCallback(async () => {
+    try {
+      const next = await getReactionCounts(post.id);
+      setLocalReactionCounts(next);
+    } catch {
+      /* ReactionBar already updates optimistically */
+    }
+  }, [post.id]);
+
+  const liveCommentCount = useLiveCommentCount(post.id, post.comment_count);
+  const { saved: userSaved, busy: saveBusy, toggle: toggleSave } = useSavePost(
+    post.id,
+    Boolean(post.user_saved),
   );
 
-  const mediaTranslateY = useMemo(
-    () =>
-      scrollY.interpolate({
-        inputRange: [0, metrics.collapseDistance],
-        outputRange: [0, -(metrics.maxOuterHeight * (1 - minScale)) / 2],
-        extrapolate: 'clamp',
-      }),
-    [metrics.collapseDistance, metrics.maxOuterHeight, minScale, scrollY],
+  const handleSavePress = useCallback(async () => {
+    if (saveBusy) return;
+    triggerLightHaptic();
+    const wasSaved = userSaved;
+    if (!wasSaved) showAddedToCollectionsToast();
+    try {
+      await toggleSave();
+    } catch {
+      /* hook reverts optimistic state */
+    }
+  }, [saveBusy, toggleSave, userSaved]);
+
+  const openAdviceSheet = useCallback(() => {
+    setSheetTab('advice');
+    setSheetModel(null);
+    setSheetVisible(true);
+  }, []);
+
+  const openAiResponseSheet = useCallback((model: AiModelName) => {
+    triggerSelectionHaptic();
+    setSheetTab('ai_responses');
+    setSheetModel(model);
+    setSheetVisible(true);
+  }, []);
+
+  useEffect(() => {
+    if (!openAdvicesRef) return;
+    openAdvicesRef.current = openAdviceSheet;
+    return () => {
+      openAdvicesRef.current = null;
+    };
+  }, [openAdviceSheet, openAdvicesRef]);
+
+  const isOwnPost = Boolean(viewerUserId && post.user_id === viewerUserId);
+  const { following, followBusy, canToggleFollow, onToggleFollow } = useSmartFeedAuthorFollow(
+    post,
+    viewerUserId,
+  );
+  const closePostMenu = useCallback(() => setPostMenuVisible(false), []);
+  const { handleCopyLink, handleReport, handleBlock, canBlock } = usePostModerationActions({
+    postId: post.id,
+    authorId: post.user_id,
+    authorDisplayName: post.user?.display_name,
+    onMenuClose: closePostMenu,
+    onAuthorBlocked,
+  });
+
+  const handleDeletePost = useCallback(() => {
+    confirmDeleteOwnPost(post.id, {
+      onCloseMenu: closePostMenu,
+      onDeleted: onDeleted ?? (() => { }),
+    });
+  }, [closePostMenu, onDeleted, post.id]);
+
+  const handleToggleReactorsHidden = useCallback(async () => {
+    const next = !reactionsHidden;
+    closePostMenu();
+    setReactionsHidden(next);
+    setMenuBusy(true);
+    try {
+      await setPostReactionsHidden(post.id, next);
+    } catch {
+      setReactionsHidden(!next);
+      Alert.alert('Could not update', 'Please try again.');
+    } finally {
+      setMenuBusy(false);
+    }
+  }, [closePostMenu, post.id, reactionsHidden]);
+
+  const caption = useMemo(
+    () => decodeHtmlEntities(normalizeTextContent(post.question_text ?? '')).trim(),
+    [post.question_text],
   );
 
-  const overlayOpacity = useMemo(
-    () =>
-      scrollY.interpolate({
-        inputRange: [0, metrics.collapseDistance * 0.55, metrics.collapseDistance],
-        outputRange: [1, 0.35, 0],
-        extrapolate: 'clamp',
-      }),
-    [metrics.collapseDistance, scrollY],
-  );
+  const handleSharePost = useCallback(async () => {
+    const url = getPostShareUrl(post.id);
+    const message = caption ? `${caption}\n\n${url}` : url;
+    try {
+      await Share.share(Platform.OS === 'ios' ? { message, url } : { message });
+    } catch {
+      /* user cancelled or share unavailable */
+    }
+  }, [caption, post.id]);
+
+  const handleMenuSharePress = useCallback(() => {
+    triggerLightHaptic();
+    closePostMenu();
+    if (shareDelayTimerRef.current) {
+      clearTimeout(shareDelayTimerRef.current);
+    }
+    shareDelayTimerRef.current = setTimeout(() => {
+      shareDelayTimerRef.current = null;
+      void handleSharePost();
+    }, Platform.OS === 'ios' ? 320 : 50);
+  }, [closePostMenu, handleSharePost]);
+
+  const handleSendToAiStudio = useCallback(() => {
+    triggerLightHaptic();
+    navigation.navigate('AIStudio', {
+      prefillVideoUrl: post.video_url ?? undefined,
+      prefillVideoThumbnailUrl: post.video_thumbnail_url ?? null,
+      prefillVideoDurationSec: post.video_duration_sec ?? null,
+      prefillText: caption || undefined,
+      sourceAuthorName: post.user?.display_name ?? 'User',
+      sourceAuthorAvatarUrl: post.user?.avatar_url ?? null,
+      sourcePost: post,
+      prefillNonce: Date.now(),
+    });
+  }, [caption, navigation, post]);
+
+  const measureHeroRect = useCallback(() => {
+    if (!heroBoxRef.current?.measureInWindow) return;
+    heroBoxRef.current.measureInWindow((x, y, w, h) => {
+      if (w > 20 && h > 20) {
+        setSmartFeedHeroRect(post.id, {
+          x,
+          y,
+          width: w,
+          height: h,
+          borderRadius: VIDEO_CARD_RADIUS,
+        });
+      }
+    });
+  }, [post.id]);
 
   const handleCardVideoTap = useCallback(
     (positionMs: number) => {
@@ -500,7 +779,7 @@ function SmartFeedVideoHeroComponent({
               y,
               width: w,
               height: h,
-              borderRadius: SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
+              borderRadius: VIDEO_CARD_RADIUS,
             });
           }
           onVideoTap?.(positionMs);
@@ -512,30 +791,46 @@ function SmartFeedVideoHeroComponent({
     [onVideoTap, post.id],
   );
 
+  const handleToggleTopMute = useCallback(() => {
+    triggerLightHaptic();
+    const nextMuted = toggleSmartFeedVideoMuted();
+    if (!nextMuted) {
+      void configureVideoAudioMode().catch(() => { });
+    }
+  }, []);
+
   if (!post.video_url) return null;
 
+  const topGradId = `video-card-top-scrim-${post.id}`;
+  const bottomGradId = `video-card-bottom-scrim-${post.id}`;
+  const displayName = post.user?.display_name ?? 'User';
+  const collapsedCaption = caption.replace(/\n{2,}/g, '\n');
+
   return (
-    <View style={styles.fill}>
-      <Animated.View
+    <View style={styles.outerWrap}>
+      <View
+        ref={heroBoxRef}
+        onLayout={measureHeroRect}
+        onTouchStart={measureHeroRect}
+        collapsable={false}
         style={[
-          styles.anchor,
+          styles.cardShadowWrap,
           {
-            width: metrics.maxOuterWidth,
-            height: metrics.maxOuterHeight,
-            transform: [{ translateY: mediaTranslateY }, { scale: mediaScale }],
+            shadowOpacity: inFullView ? 0 : isDark ? 0.45 : 0.24,
+            backgroundColor: inFullView ? 'transparent' : '#12121A',
           },
         ]}
       >
         <View
-          ref={heroBoxRef}
-          collapsable={false}
           style={[
-            styles.hero,
+            styles.cardRoot,
             {
-              width,
-              height: metrics.maxInnerHeight,
-              borderRadius: SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
-              backgroundColor: inFullView ? 'transparent' : '#14141c',
+              borderColor: inFullView
+                ? 'transparent'
+                : isDark
+                  ? 'rgba(255,255,255,0.12)'
+                  : 'rgba(255,255,255,0.92)',
+              backgroundColor: inFullView ? 'transparent' : '#12121A',
             },
           ]}
         >
@@ -553,6 +848,7 @@ function SmartFeedVideoHeroComponent({
                 muted={muted}
                 videoResume={videoResume}
                 onVideoTap={handleCardVideoTap}
+                hideMuteButton
               />
             </View>
           ) : inFullView ? null : (
@@ -565,63 +861,966 @@ function SmartFeedVideoHeroComponent({
             />
           )}
 
-          {!inFullView ? (
+          {!cleanMode ? (
             <>
-              <SmartFeedMediaHeroControls
-                gridActive={gridActive}
-                onToggleGrid={onToggleGrid}
-                onOpenPostMenu={onOpenPostMenu}
-                leaderboardRank={leaderboardRank}
-              />
-
-              <Animated.View style={[styles.bottomOverlay, { opacity: overlayOpacity }]} pointerEvents="none">
-                <Svg width="100%" height="100%" preserveAspectRatio="none" style={StyleSheet.absoluteFill}>
+              <View style={styles.topScrim} pointerEvents="none">
+                <Svg width="100%" height="100%" preserveAspectRatio="none">
                   <Defs>
-                    <LinearGradient id={scrimGradientId} x1="0" y1="0" x2="0" y2="1">
-                      <Stop offset="0" stopColor="#1A1A2E" stopOpacity="0" />
-                      <Stop offset="0.45" stopColor="#1A1A2E" stopOpacity="0.06" />
-                      <Stop offset="1" stopColor="#1A1A2E" stopOpacity="0.52" />
+                    <LinearGradient id={topGradId} x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0" stopColor="#000000" stopOpacity="0.22" />
+                      <Stop offset="1" stopColor="#000000" stopOpacity="0" />
                     </LinearGradient>
                   </Defs>
-                  <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${scrimGradientId})`} />
+                  <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${topGradId})`} />
                 </Svg>
-              </Animated.View>
+              </View>
+
+              <View style={styles.bottomScrim} pointerEvents="none">
+                <Svg width="100%" height="100%" preserveAspectRatio="none">
+                  <Defs>
+                    <LinearGradient id={bottomGradId} x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0" stopColor="#000000" stopOpacity="0" />
+                      <Stop offset="0.38" stopColor="#000000" stopOpacity="0.1" />
+                      <Stop offset="0.72" stopColor="#000000" stopOpacity="0.34" />
+                      <Stop offset="1" stopColor="#000000" stopOpacity="0.54" />
+                    </LinearGradient>
+                  </Defs>
+                  <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${bottomGradId})`} />
+                </Svg>
+              </View>
             </>
           ) : null}
+
+          <View style={styles.topBar} pointerEvents="box-none">
+            <View style={styles.topBarLeft} pointerEvents="box-none">
+              <TouchableOpacity
+                style={styles.topIconBtn}
+                onPress={() => {
+                  triggerLightHaptic();
+                  toggleSmartFeedPhotoCleanMode();
+                }}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel={cleanMode ? 'Show card details' : 'Hide card details'}
+                accessibilityState={{ selected: cleanMode }}
+              >
+                <Ionicons
+                  name={cleanMode ? 'contract-outline' : 'expand-outline'}
+                  size={20}
+                  color="#FFFFFF"
+                  style={styles.topIconGlyph}
+                />
+              </TouchableOpacity>
+              {!cleanMode && leaderboardRank ? (
+                <LeaderboardRankPill rank={leaderboardRank} variant="badge" />
+              ) : null}
+            </View>
+
+            {!cleanMode ? (
+              <View style={styles.topBarRight} pointerEvents="box-none">
+                <TouchableOpacity
+                  style={styles.topIconBtn}
+                  onPress={handleToggleTopMute}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel={muted ? 'Unmute' : 'Mute'}
+                >
+                  <Ionicons
+                    name={muted ? 'volume-mute' : 'volume-high'}
+                    size={20}
+                    color="#FFFFFF"
+                    style={styles.topIconGlyph}
+                  />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.topMenuBtn}
+                  onPress={() => setPostMenuVisible(true)}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel="Post options"
+                >
+                  <Ionicons
+                    name="ellipsis-horizontal"
+                    size={20}
+                    color="#FFFFFF"
+                    style={styles.topIconGlyph}
+                  />
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+
+          {!cleanMode && sortedAnswers.length > 0 ? (
+            <View style={styles.rightRail} pointerEvents="box-none">
+              {sortedAnswers.map((ans) => {
+                const totalReacts = aiReactionTotals[ans.id] ?? 0;
+                const isAiActive =
+                  sheetVisible && sheetTab === 'ai_responses' && sheetModel === ans.model_name;
+                return (
+                  <TouchableOpacity
+                    key={ans.id || ans.model_name}
+                    style={styles.railHit}
+                    onPress={() => openAiResponseSheet(ans.model_name)}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                    accessibilityLabel={`View ${MODEL_BRAND[ans.model_name]} AI response, ${totalReacts} reactions`}
+                  >
+                    <View style={[styles.aiRailBtn, isAiActive ? styles.railGlassBtnActive : null]}>
+                      <AiModelLogo model={ans.model_name} size={AI_LOGO_SIZE} isDark />
+                      <View style={styles.aiPlainCountBadge}>
+                        <Text style={styles.aiPlainCountBadgeText}>
+                          {totalReacts > 99 ? '99+' : totalReacts}
+                        </Text>
+                      </View>
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {!cleanMode ? (
+            <View style={styles.bottomLeftStack} pointerEvents="box-none">
+              <View style={styles.authorRow}>
+                <TouchableOpacity
+                  onPress={() => {
+                    const targetId = post.user?.id ?? post.user_id;
+                    if (targetId && onUserPress) onUserPress(targetId);
+                  }}
+                  activeOpacity={0.85}
+                  disabled={!onUserPress}
+                >
+                  <View style={styles.authorAvatar}>
+                    {post.user?.avatar_url ? (
+                      <Image
+                        source={{ uri: post.user.avatar_url }}
+                        style={StyleSheet.absoluteFill}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <Text style={styles.authorAvatarInitial}>
+                        {displayName[0]?.toUpperCase() ?? 'U'}
+                      </Text>
+                    )}
+                  </View>
+                </TouchableOpacity>
+
+                <View style={styles.authorMeta}>
+                  <View style={styles.authorNameRow}>
+                    <TouchableOpacity
+                      style={styles.authorNameTap}
+                      onPress={() => {
+                        const targetId = post.user?.id ?? post.user_id;
+                        if (targetId && onUserPress) onUserPress(targetId);
+                      }}
+                      activeOpacity={0.85}
+                      disabled={!onUserPress}
+                    >
+                      <Text style={styles.authorName} numberOfLines={1}>
+                        {displayName}
+                      </Text>
+                      {post.user?.is_premium ? <PremiumBlueMark size={13} /> : null}
+                      {isOwnPost ? <YouMark /> : null}
+                    </TouchableOpacity>
+                    {canToggleFollow && !isOwnPost ? (
+                      <SmartFeedFollowLabel
+                        following={following}
+                        busy={followBusy}
+                        onPress={() => void onToggleFollow()}
+                        compact
+                        borderless
+                      />
+                    ) : null}
+                  </View>
+                  <View style={styles.timeRow}>
+                    <PostVisibilityIcon
+                      visibility={post.visibility}
+                      color="rgba(255,255,255,0.52)"
+                      size={11}
+                    />
+                    <Text style={styles.timeText} numberOfLines={1}>
+                      {formatDistanceToNow(new Date(post.created_at), { addSuffix: true })}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
+              {post.is_surprised ? (
+                <View style={styles.surprisedWrap}>
+                  <SurprisedPostTab noOuterMargin />
+                </View>
+              ) : null}
+
+              {caption.length > 0 ? (
+                captionExpanded ? (
+                  <ScrollView
+                    style={styles.captionExpandedScroll}
+                    nestedScrollEnabled
+                    showsVerticalScrollIndicator={false}
+                    keyboardShouldPersistTaps="handled"
+                    bounces={false}
+                    onTouchStart={lockCaptionScroll}
+                    onScrollBeginDrag={lockCaptionScroll}
+                    onStartShouldSetResponder={() => true}
+                    onMoveShouldSetResponder={() => true}
+                    onStartShouldSetResponderCapture={() => {
+                      lockCaptionScroll();
+                      return false;
+                    }}
+                    onMoveShouldSetResponderCapture={() => {
+                      lockCaptionScroll();
+                      return false;
+                    }}
+                    onResponderTerminationRequest={() => false}
+                  >
+                    <View style={styles.captionExpandedBackdrop}>
+                      <ExpandableTextSection
+                        expandable={captionHasOverflow || captionExpanded}
+                        expanded={captionExpanded}
+                        onToggle={() => setCaptionExpanded((v) => !v)}
+                        captureTouches
+                        pressTarget="all"
+                        linkStyle={styles.captionMoreLink}
+                        linkContainerStyle={styles.captionMoreHit}
+                      >
+                        <QuestionBodyWithHashtags
+                          text={caption}
+                          style={styles.captionText}
+                          disableCollapsedMinHeight
+                        />
+                      </ExpandableTextSection>
+                    </View>
+                  </ScrollView>
+                ) : (
+                  <View style={styles.captionCollapsedWrap}>
+                    <ExpandableTextSection
+                      expandable={captionHasOverflow || captionExpanded}
+                      expanded={captionExpanded}
+                      onToggle={() => setCaptionExpanded((v) => !v)}
+                      captureTouches
+                      pressTarget="text"
+                      linkStyle={styles.captionMoreLink}
+                      linkContainerStyle={styles.captionMoreHit}
+                    >
+                      <QuestionBodyWithHashtags
+                        text={collapsedCaption}
+                        style={styles.captionText}
+                        numberOfLines={CAPTION_COLLAPSED_LINES}
+                        disableCollapsedMinHeight
+                        onTextLayout={(e) => {
+                          if (textExceedsLineLimit(e, collapsedCaption, CAPTION_COLLAPSED_LINES)) {
+                            setCaptionHasOverflow(true);
+                          }
+                        }}
+                      />
+                    </ExpandableTextSection>
+                  </View>
+                )
+              ) : null}
+            </View>
+          ) : null}
         </View>
-      </Animated.View>
+      </View>
+
+      <View
+        style={[
+          styles.belowCardRow,
+          cleanMode ? styles.belowCardRowHidden : null,
+        ]}
+        pointerEvents={cleanMode ? 'none' : 'auto'}
+      >
+        <View style={styles.belowReactionWrap}>
+          <ReactionBar
+            postId={post.id}
+            counts={localReactionCounts}
+            userReaction={localUserReaction}
+            onReactionChange={() => {
+              void handleReactionChanged();
+            }}
+            variant="circle"
+          />
+        </View>
+
+        <View style={styles.belowActionGroup}>
+          <TouchableOpacity
+            style={styles.railHit}
+            onPress={handleSendToAiStudio}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Send to AI Studio"
+          >
+            <View
+              style={[
+                styles.belowActionBtn,
+                {
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : colors.surface,
+                  borderColor: isDark ? 'rgba(255,255,255,0.18)' : colors.borderLight,
+                },
+              ]}
+            >
+              <Ionicons
+                name="sparkles-outline"
+                size={BELOW_ACTION_ICON_SIZE}
+                color={colors.text}
+              />
+            </View>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.railHit}
+            onPress={() => {
+              triggerLightHaptic();
+              openAdviceSheet();
+            }}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Advice"
+          >
+            <View
+              style={[
+                styles.belowActionBtn,
+                {
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : colors.surface,
+                  borderColor: isDark ? 'rgba(255,255,255,0.18)' : colors.borderLight,
+                },
+                sheetVisible && sheetTab === 'advice'
+                  ? {
+                    backgroundColor: colors.primary + '22',
+                    borderColor: colors.primary + '66',
+                  }
+                  : null,
+              ]}
+            >
+              <Ionicons
+                name="chatbubble-ellipses-outline"
+                size={BELOW_ACTION_ICON_SIZE}
+                color={sheetVisible && sheetTab === 'advice' ? colors.primary : colors.text}
+              />
+              {liveCommentCount > 0 ? (
+                <View style={[styles.railCountBadge, { backgroundColor: colors.primary }]}>
+                  <Text style={styles.railCountBadgeText}>
+                    {liveCommentCount > 99 ? '99+' : liveCommentCount}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.railHit}
+            onPress={() => void handleSavePress()}
+            disabled={saveBusy}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel={
+              userSaved ? SocialLabels.removeFromCollection : SocialLabels.collectPost
+            }
+            accessibilityState={{ selected: userSaved, disabled: saveBusy }}
+          >
+            <View
+              style={[
+                styles.belowActionBtn,
+                {
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : colors.surface,
+                  borderColor: isDark ? 'rgba(255,255,255,0.18)' : colors.borderLight,
+                },
+                userSaved
+                  ? {
+                    backgroundColor: colors.primary + '22',
+                    borderColor: colors.primary + '66',
+                  }
+                  : null,
+              ]}
+            >
+              <Ionicons
+                name={userSaved ? 'bookmark' : 'bookmark-outline'}
+                size={BELOW_ACTION_ICON_SIZE}
+                color={userSaved ? colors.primary : colors.text}
+              />
+            </View>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.railHit}
+            onPress={() => {
+              triggerLightHaptic();
+              void handleSharePost();
+            }}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Share post"
+          >
+            <View
+              style={[
+                styles.belowActionBtn,
+                {
+                  backgroundColor: isDark ? 'rgba(255,255,255,0.1)' : colors.surface,
+                  borderColor: isDark ? 'rgba(255,255,255,0.18)' : colors.borderLight,
+                },
+              ]}
+            >
+              <Ionicons
+                name="arrow-redo-outline"
+                size={BELOW_ACTION_ICON_SIZE}
+                color={colors.text}
+              />
+            </View>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <SmartFeedAdvicesSheet
+        visible={sheetVisible}
+        onClose={() => setSheetVisible(false)}
+        postId={post.id}
+        adviceCount={liveCommentCount}
+        aiAnswers={post.ai_answers}
+        initialTab={sheetTab}
+        initialModel={sheetModel}
+        onUserPress={onUserPress}
+      />
+
+      <Modal
+        visible={postMenuVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={closePostMenu}
+      >
+        <View style={styles.menuRoot}>
+          <Pressable
+            style={[styles.menuBackdrop, { backgroundColor: colors.overlay }]}
+            onPress={closePostMenu}
+          />
+          <View
+            style={[
+              styles.menuSheet,
+              {
+                backgroundColor: colors.surface,
+                borderTopColor: colors.borderLight,
+                paddingBottom: Math.max(insets.bottom, Spacing.md) + Spacing.sm,
+              },
+            ]}
+          >
+            <View style={[styles.menuHandle, { backgroundColor: colors.border }]} />
+            {isOwnPost ? (
+              <>
+                {onOpenInsights ? (
+                  <>
+                    <TouchableOpacity
+                      style={styles.menuRow}
+                      onPress={() => {
+                        closePostMenu();
+                        onOpenInsights(post.id);
+                      }}
+                      activeOpacity={0.65}
+                      accessibilityRole="button"
+                      accessibilityLabel="View post insights"
+                    >
+                      <Ionicons
+                        name="analytics-outline"
+                        size={22}
+                        color={colors.primary}
+                        style={styles.menuRowIcon}
+                      />
+                      <Text style={[styles.menuRowLabel, { color: colors.text }]}>Insights</Text>
+                    </TouchableOpacity>
+                    <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                  </>
+                ) : null}
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={() => void handleToggleReactorsHidden()}
+                  disabled={menuBusy}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    reactionsHidden ? 'Show reactors to others' : 'Hide reactors from others'
+                  }
+                >
+                  <Ionicons
+                    name={reactionsHidden ? 'eye-outline' : 'eye-off-outline'}
+                    size={22}
+                    color={colors.primary}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>
+                    {reactionsHidden ? 'Show reactors to others' : 'Hide reactors from others'}
+                  </Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleMenuSharePress}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Share"
+                >
+                  <Ionicons
+                    name="share-outline"
+                    size={22}
+                    color={colors.primary}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>Share</Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleCopyLink}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Copy link"
+                >
+                  <Ionicons
+                    name="link-outline"
+                    size={22}
+                    color={colors.primary}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>Copy link</Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleDeletePost}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete post"
+                >
+                  <Ionicons
+                    name="trash-outline"
+                    size={22}
+                    color={colors.error}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.error }]}>Delete post</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleReport}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Report"
+                >
+                  <Ionicons
+                    name="flag-outline"
+                    size={22}
+                    color={colors.warning}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>Report</Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleBlock}
+                  disabled={!canBlock}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Block"
+                >
+                  <Ionicons
+                    name="ban-outline"
+                    size={22}
+                    color={colors.error}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.error }]}>Block</Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleMenuSharePress}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Share"
+                >
+                  <Ionicons
+                    name="share-outline"
+                    size={22}
+                    color={colors.primary}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>Share</Text>
+                </TouchableOpacity>
+                <View style={[styles.menuDivider, { backgroundColor: colors.borderLight }]} />
+                <TouchableOpacity
+                  style={styles.menuRow}
+                  onPress={handleCopyLink}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Copy link"
+                >
+                  <Ionicons
+                    name="link-outline"
+                    size={22}
+                    color={colors.primary}
+                    style={styles.menuRowIcon}
+                  />
+                  <Text style={[styles.menuRowLabel, { color: colors.text }]}>Copy link</Text>
+                </TouchableOpacity>
+              </>
+            )}
+            <TouchableOpacity
+              style={[styles.menuCancel, { backgroundColor: colors.borderLight }]}
+              onPress={closePostMenu}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+            >
+              <Text style={[styles.menuCancelLabel, { color: colors.text }]}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  fill: {
+  outerWrap: {
     flex: 1,
     width: '100%',
-    overflow: 'hidden',
-    borderBottomLeftRadius: SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
-    borderBottomRightRadius: SMART_FEED_MEDIA_HERO_BOTTOM_RADIUS,
+    flexDirection: 'column',
   },
-  anchor: {
-    alignSelf: 'center',
-    alignItems: 'flex-start',
-    justifyContent: 'flex-start',
-  },
-  hero: {
-    overflow: 'hidden',
-    backgroundColor: '#14141c',
+  cardShadowWrap: {
+    flex: 1,
+    width: '100%',
+    borderRadius: VIDEO_CARD_RADIUS,
     borderCurve: 'continuous',
+    backgroundColor: '#12121A',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 14 },
+    shadowRadius: 22,
+    elevation: 12,
+  },
+  cardRoot: {
+    flex: 1,
+    width: '100%',
+    borderRadius: VIDEO_CARD_RADIUS,
+    borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    backgroundColor: '#12121A',
   },
   hiddenWhileFullView: {
     opacity: 0,
   },
-  bottomOverlay: {
+  topScrim: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 82,
+    zIndex: 2,
+  },
+  bottomScrim: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    height: '32%',
+    height: '40%',
     zIndex: 2,
+  },
+  topBar: {
+    position: 'absolute',
+    top: SMART_FEED_GRID_TOGGLE_INSET,
+    left: SMART_FEED_GRID_TOGGLE_INSET,
+    right: SMART_FEED_GRID_TOGGLE_INSET,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    zIndex: 7,
+  },
+  topBarLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+  },
+  topBarRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  topIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  topIconGlyph: {
+    textShadowColor: 'rgba(0,0,0,0.55)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  topMenuBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rightRail: {
+    position: 'absolute',
+    right: 12,
+    bottom: 14,
+    alignItems: 'center',
+    gap: 10,
+    zIndex: 8,
+  },
+  railHit: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'visible',
+  },
+  aiRailBtn: {
+    width: RAIL_BTN_SIZE,
+    height: RAIL_BTN_SIZE,
+    borderRadius: RAIL_BTN_SIZE / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'visible',
+  },
+  railGlassBtnActive: {
+    backgroundColor: 'rgba(108,92,231,0.38)',
+    borderWidth: 1,
+    borderColor: 'rgba(196,181,253,0.72)',
+  },
+  aiPlainCountBadge: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    minWidth: 18,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  aiPlainCountBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0,0,0,0.85)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  railCountBadge: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    backgroundColor: '#6C5CE7',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  railCountBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  bottomLeftStack: {
+    position: 'absolute',
+    left: 14,
+    right: RAIL_BTN_SIZE + 24,
+    bottom: 14,
+    flexDirection: 'column',
+    zIndex: 7,
+  },
+  authorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    width: '100%',
+  },
+  authorAvatar: {
+    width: AUTHOR_AVATAR_SIZE,
+    height: AUTHOR_AVATAR_SIZE,
+    borderRadius: AUTHOR_AVATAR_SIZE / 2,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#6C5CE7',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.45)',
+    flexShrink: 0,
+  },
+  authorAvatarInitial: {
+    color: 'rgba(255,255,255,0.85)',
+    fontSize: FontSize.sm,
+    fontWeight: '600',
+  },
+  authorMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  authorNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  authorNameTap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  authorName: {
+    color: 'rgba(255,255,255,0.82)',
+    fontSize: 14,
+    fontWeight: '600',
+    flexShrink: 1,
+    textShadowColor: 'rgba(0,0,0,0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  timeText: {
+    color: 'rgba(255,255,255,0.56)',
+    fontSize: 11,
+    fontWeight: '500',
+    textShadowColor: 'rgba(0,0,0,0.4)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
+  },
+  surprisedWrap: {
+    marginTop: 5,
+    marginBottom: 1,
+    alignSelf: 'flex-start',
+  },
+  captionCollapsedWrap: {
+    marginTop: 6,
+  },
+  captionExpandedScroll: {
+    marginTop: 6,
+    maxHeight: 140,
+  },
+  captionExpandedBackdrop: {},
+  captionText: {
+    color: 'rgba(255,255,255,0.78)',
+    fontSize: 13.5,
+    lineHeight: 19,
+    fontWeight: '400',
+    textShadowColor: 'rgba(0,0,0,0.5)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  captionMoreLink: {
+    color: 'rgba(255,255,255,0.58)',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  captionMoreHit: {
+    paddingVertical: 2,
+  },
+  belowCardRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm,
+    height: BELOW_ACTION_BTN_SIZE,
+    marginTop: 10,
+    paddingHorizontal: 2,
+  },
+  belowCardRowHidden: {
+    opacity: 0,
+  },
+  belowReactionWrap: {
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  belowActionGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  belowActionBtn: {
+    width: BELOW_ACTION_BTN_SIZE,
+    height: BELOW_ACTION_BTN_SIZE,
+    borderRadius: BELOW_ACTION_BTN_SIZE / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.12,
+    shadowRadius: 6,
+    elevation: 3,
+    overflow: 'visible',
+  },
+  menuRoot: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  menuBackdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  menuSheet: {
+    borderTopLeftRadius: BorderRadius.xl,
+    borderTopRightRadius: BorderRadius.xl,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+  },
+  menuHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: Spacing.md,
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: Spacing.sm,
+  },
+  menuRowIcon: {
+    marginRight: 12,
+  },
+  menuRowLabel: {
+    fontSize: FontSize.md,
+    fontWeight: '600',
+  },
+  menuDivider: {
+    height: StyleSheet.hairlineWidth,
+  },
+  menuCancel: {
+    marginTop: Spacing.sm,
+    paddingVertical: 13,
+    borderRadius: BorderRadius.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuCancelLabel: {
+    fontSize: FontSize.md,
+    fontWeight: '700',
   },
   centerOverlay: {
     ...StyleSheet.absoluteFill,
@@ -664,15 +1863,4 @@ const styles = StyleSheet.create({
   },
 });
 
-export const SmartFeedVideoHero = memo(SmartFeedVideoHeroComponent, (prev, next) => {
-  return (
-    prev.post.id === next.post.id &&
-    prev.post.video_url === next.post.video_url &&
-    prev.post.video_thumbnail_url === next.post.video_thumbnail_url &&
-    prev.width === next.width &&
-    prev.metrics === next.metrics &&
-    prev.gridActive === next.gridActive &&
-    prev.leaderboardRank === next.leaderboardRank &&
-    prev.scrollY === next.scrollY
-  );
-});
+export const SmartFeedVideoHero = memo(SmartFeedVideoHeroComponent);

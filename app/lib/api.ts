@@ -715,6 +715,35 @@ export async function searchPosts(searchQuery: string, limit = 25): Promise<Ques
  * Top published **public** posts by reactions received this calendar month (Southeast Asia time).
  * Order matches ranking (1st, 2nd, …). Requires migrations `025_leaderboard_public_reactions.sql`, `033_leaderboard_monthly.sql`, `034_leaderboard_sea_timezone.sql`.
  */
+export type UserTopAiModel = {
+  ai_model: 'claude' | 'chatgpt' | 'gemini' | 'grok' | 'klencr';
+  usage_count: number;
+};
+
+/** Returns the top N most-used AI models for a user from `user_ai_model_usage`. */
+export async function fetchUserTopAiModels(
+  userId: string,
+  limit = 3,
+): Promise<UserTopAiModel[]> {
+  if (!userId) return [];
+  return cachedQuery(`top_ai_models:${userId}:${limit}`, 30_000, async () => {
+    const { data, error } = await supabase.rpc('get_user_top_ai_models', {
+      p_user_id: userId,
+      p_limit: limit,
+    });
+    if (error || !Array.isArray(data)) return [];
+    return data
+      .filter(
+        (row): row is { ai_model: UserTopAiModel['ai_model']; usage_count: number | string } =>
+          Boolean(row?.ai_model) && Number(row?.usage_count ?? 0) > 0,
+      )
+      .map((row) => ({
+        ai_model: row.ai_model,
+        usage_count: Number(row.usage_count),
+      }));
+  });
+}
+
 export async function fetchLeaderboardPosts(limit = 3): Promise<QuestionWithAnswers[]> {
   const safeLimit = Math.min(Math.max(limit, 1), 50);
   return cachedQuery(`leaderboard:${safeLimit}`, 30_000, async () => {
@@ -1390,14 +1419,30 @@ export async function publishQuestion(
   if (error) throw error;
 }
 
+/** Strip prepended AI Studio thread history so Smart Feed shows only the shared turn. */
+function stripStudioThreadHistory(rawText: string): string {
+  const marker = 'User message:';
+  if (rawText.includes('[Conversation thread history]')) {
+    const idx = rawText.lastIndexOf(marker);
+    if (idx >= 0) {
+      const tail = rawText.slice(idx + marker.length).trim();
+      if (tail) return tail;
+    }
+    const afterHistory = rawText.split(/\n\n+/).slice(1).join('\n\n').trim();
+    if (afterHistory) return afterHistory;
+  }
+  return rawText.trim();
+}
+
 /** Publish an AI Studio turn (question + answers) to Smart Feed. */
 export async function shareStudioTurnToFeed(
   questionId: string,
   visibility: PostVisibility = 'public',
+  cleanQuestionText?: string | null,
 ): Promise<{ alreadyPublished: boolean }> {
   const { data: question, error: fetchError } = await supabase
     .from('questions')
-    .select('is_published')
+    .select('is_published, question_text')
     .eq('id', questionId)
     .maybeSingle();
 
@@ -1405,15 +1450,32 @@ export async function shareStudioTurnToFeed(
   if (!question) throw new Error('Post not found.');
   if (question.is_published) return { alreadyPublished: true };
 
+  const nextQuestionText =
+    cleanQuestionText?.trim() ||
+    stripStudioThreadHistory(
+      typeof question.question_text === 'string' ? question.question_text : '',
+    );
+
   const publishedAt = new Date().toISOString();
+  const updatePayload: {
+    is_published: boolean;
+    is_surprised: boolean;
+    visibility: PostVisibility;
+    created_at: string;
+    question_text?: string;
+  } = {
+    is_published: true,
+    is_surprised: false,
+    visibility,
+    created_at: publishedAt,
+  };
+  if (nextQuestionText) {
+    updatePayload.question_text = nextQuestionText;
+  }
+
   const { error } = await supabase
     .from('questions')
-    .update({
-      is_published: true,
-      is_surprised: false,
-      visibility,
-      created_at: publishedAt,
-    })
+    .update(updatePayload)
     .eq('id', questionId);
 
   if (error) throw error;

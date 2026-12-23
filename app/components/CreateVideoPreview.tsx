@@ -35,10 +35,15 @@ export function CreateVideoPreview({
   const [loading, setLoading] = useState(true);
 
   const usesNormalAiQuota = weeklyQuota != null;
+  const hasVideoLimit = usesNormalAiQuota || Number.isFinite(dailyVideoLimit);
   const quotaUsed = usesNormalAiQuota ? weeklyQuota.used : videosUsedToday;
   const quotaLimit = usesNormalAiQuota ? weeklyQuota.limit : dailyVideoLimit;
-  const quotaRemaining = usesNormalAiQuota ? weeklyQuota.remaining : Math.max(0, dailyVideoLimit - videosUsedToday);
-  const quotaPct = quotaLimit > 0 ? Math.min(1, quotaUsed / quotaLimit) : 1;
+  const quotaRemaining = usesNormalAiQuota
+    ? weeklyQuota.remaining
+    : hasVideoLimit
+      ? Math.max(0, dailyVideoLimit - videosUsedToday)
+      : Infinity;
+  const quotaPct = hasVideoLimit && quotaLimit > 0 ? Math.min(1, quotaUsed / quotaLimit) : 0;
   const isQuotaLoading = usesNormalAiQuota ? weeklyQuotaLoading : quotaLoading;
 
   const onStatus = useCallback((s: AVPlaybackStatus) => {
@@ -110,26 +115,32 @@ export function CreateVideoPreview({
           Max {VIDEO_MAX_DURATION_LABEL} per clip
           {usesNormalAiQuota
             ? ` · counts toward your ${quotaLimit} Normal AI post${quotaLimit === 1 ? '' : 's'} today`
-            : ` · ${dailyVideoLimit} post${dailyVideoLimit === 1 ? '' : 's'} per day on Pro`}
+            : hasVideoLimit
+              ? ` · ${dailyVideoLimit} post${dailyVideoLimit === 1 ? '' : 's'} per day on Pro`
+              : ' · Unlimited on Pro'}
         </Text>
-        <View style={[styles.quotaTrack, { backgroundColor: colors.borderLight }]}>
-          <View
-            style={[
-              styles.quotaFill,
-              {
-                width: `${Math.max(quotaPct * 100, quotaUsed > 0 ? 8 : 0)}%`,
-                backgroundColor: quotaRemaining > 0 ? colors.primary : colors.error,
-              },
-            ]}
-          />
-        </View>
-        <Text style={[styles.quotaLabel, { color: colors.textTertiary }]}>
-          {isQuotaLoading
-            ? usesNormalAiQuota
-              ? 'Checking Normal AI daily quota…'
-              : 'Checking today’s video quota…'
-            : `${quotaUsed} of ${quotaLimit} ${usesNormalAiQuota ? 'Normal AI post' : 'video post'}${quotaLimit === 1 ? '' : 's'} used today · ${quotaRemaining} left`}
-        </Text>
+        {hasVideoLimit ? (
+          <>
+            <View style={[styles.quotaTrack, { backgroundColor: colors.borderLight }]}>
+              <View
+                style={[
+                  styles.quotaFill,
+                  {
+                    width: `${Math.max(quotaPct * 100, quotaUsed > 0 ? 8 : 0)}%`,
+                    backgroundColor: quotaRemaining > 0 ? colors.primary : colors.error,
+                  },
+                ]}
+              />
+            </View>
+            <Text style={[styles.quotaLabel, { color: colors.textTertiary }]}>
+              {isQuotaLoading
+                ? usesNormalAiQuota
+                  ? 'Checking Normal AI daily quota…'
+                  : 'Checking today’s video quota…'
+                : `${quotaUsed} of ${quotaLimit} ${usesNormalAiQuota ? 'Normal AI post' : 'video post'}${quotaLimit === 1 ? '' : 's'} used today · ${quotaRemaining} left`}
+            </Text>
+          </>
+        ) : null}
       </View>
 
       <TouchableOpacity
